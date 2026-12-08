@@ -165,20 +165,21 @@ class AudioCaptureController {
         val micRec = createMonoRecord(
             intArrayOf(
                 MediaRecorder.AudioSource.MIC,
-                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
                 MediaRecorder.AudioSource.DEFAULT
             ),
             monoBufSize
         )
 
-        // 2. Karsi Taraf Sesi (Sag Kanal) - REMOTE_SUBMIX hoparlor sesini kestigi icin kullanilmaz.
-        val intRec = createMonoRecord(
-            intArrayOf(
-                MediaRecorder.AudioSource.VOICE_CALL,
-                MediaRecorder.AudioSource.VOICE_DOWNLINK
-            ),
-            monoBufSize
-        )
+        // 2. Karsi Taraf Sesi (Sag Kanal) - root yolu zaten basarisiz olduysa veya VoIP ise
+        // cift AudioRecord ile Qualcomm Audio HAL/audioserver'i zorlama; yalnizca tek kanal MIC kullan.
+        val intRec = if (!useRootCapture && rootCaptureMode == "gsm") {
+            createMonoRecord(
+                intArrayOf(MediaRecorder.AudioSource.VOICE_CALL),
+                monoBufSize
+            )
+        } else {
+            null
+        }
 
         if (micRec != null) {
             try {
@@ -222,21 +223,19 @@ class AudioCaptureController {
                 val internalQueue = ConcurrentLinkedQueue<ShortArray>()
                 val queuedChunks = AtomicInteger(0)
 
-                // Ikinci kaynak ayri is parcaciginda okunur; sessizlikte veya bloke oldugunda mikrofonu dondurmaz.
+                // Ikinci kaynak ayri is parcaciginda okunur; HAL hata verirse veya mono kararina gecilirse hemen kapatilir.
                 internalReadJob = controllerScope.launch {
                     val tempBuf = ShortArray(monoBufSize / 2)
                     val readStartedAt = SystemClock.elapsedRealtime()
-                    var emptyReadCount = 0
-                    var warnedNotProducing = false
+                    var consecutiveErrors = 0
                     while (isRecording && isActive) {
                         val read = try {
                             activeIntRec.read(tempBuf, 0, tempBuf.size)
                         } catch (_: Exception) {
-                            -1
+                            AudioRecord.ERROR_DEAD_OBJECT
                         }
                         if (read > 0) {
-                            emptyReadCount = 0
-                            warnedNotProducing = false
+                            consecutiveErrors = 0
                             val copy = tempBuf.copyOf(read)
                             internalQueue.offer(copy)
                             if (queuedChunks.incrementAndGet() > MAX_QUEUED_CHUNKS) {
@@ -244,16 +243,18 @@ class AudioCaptureController {
                                     queuedChunks.decrementAndGet()
                                 }
                             }
+                        } else if (read < 0) {
+                            consecutiveErrors++
+                            if (read == AudioRecord.ERROR_DEAD_OBJECT || consecutiveErrors >= 5) {
+                                Log.w(TAG, "Dahili ses kaynagi HAL hatasi verdi (read=$read), audioserver kararligi icin kapatiliyor")
+                                break
+                            }
+                            delay(INTERNAL_RETRY_DELAY_MS)
                         } else {
-                            // Cagri ses yolu henuz kurulmamis olabilir. Kaynagi kapatmak yerine kisa bekle ve tekrar dene.
-                            emptyReadCount++
                             val elapsedMs = SystemClock.elapsedRealtime() - readStartedAt
-                            if (!warnedNotProducing && elapsedMs > INTERNAL_STARTUP_TOLERANCE_MS) {
-                                warnedNotProducing = true
-                                Log.w(
-                                    TAG,
-                                    "Dahili ses kaynagi henuz veri uretmiyor (read=$read, bosOkuma=$emptyReadCount), denenmeye devam ediliyor"
-                                )
+                            if (elapsedMs > INTERNAL_STARTUP_TOLERANCE_MS) {
+                                Log.w(TAG, "Dahili ses kaynagi veri uretmedi, mono kayda gecilerek serbest birakiliyor")
+                                break
                             }
                             delay(INTERNAL_RETRY_DELAY_MS)
                         }
@@ -266,7 +267,9 @@ class AudioCaptureController {
                 }
 
                 recordingJob = controllerScope.launch {
-                    writeDualPcmToWav(micRec, targetWavFile, monoBufSize, internalQueue, queuedChunks)
+                    writeDualPcmToWav(micRec, targetWavFile, monoBufSize, internalQueue, queuedChunks) {
+                        internalReadJob?.cancel()
+                    }
                 }
                 Log.i(TAG, "Cift kanalli kayit baslatildi (Sol=Mic, Sag=Aktif)")
                 return true
@@ -292,11 +295,14 @@ class AudioCaptureController {
         // Son çare fallback: doğrudan stereo AudioRecord
         val stereoBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_STEREO, AUDIO_FORMAT)
             .coerceAtLeast(8192) * 2
-        val stereoSources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-            MediaRecorder.AudioSource.MIC
-        )
+        val stereoSources = if (!useRootCapture && rootCaptureMode == "gsm") {
+            intArrayOf(
+                MediaRecorder.AudioSource.VOICE_CALL,
+                MediaRecorder.AudioSource.MIC
+            )
+        } else {
+            intArrayOf(MediaRecorder.AudioSource.MIC)
+        }
 
         var fallbackRecord: AudioRecord? = null
         for (source in stereoSources) {
@@ -380,7 +386,7 @@ class AudioCaptureController {
             currentOutput?.let { wavFile ->
                 if (wavFile.exists() && wavFile.length() > 44L) {
                     recordedChannels = 1
-                    updateWavHeader(wavFile, 1)
+                    ensureValidRootWavHeader(wavFile)
                 }
             }
             outputFile = null
@@ -692,7 +698,8 @@ class AudioCaptureController {
         file: File,
         monoBufSize: Int,
         internalQueue: ConcurrentLinkedQueue<ShortArray>,
-        queuedChunks: AtomicInteger
+        queuedChunks: AtomicInteger,
+        onSwitchedToMono: () -> Unit = {}
     ) {
         val fos = FileOutputStream(file)
         fos.write(ByteArray(44))
@@ -762,6 +769,7 @@ class AudioCaptureController {
                                     stereoMode = false
                                     recordedChannels = 1
                                     writeMonoFromStereo(pending, fos)
+                                    onSwitchedToMono()
                                     Log.w(
                                         TAG,
                                         "Ilk $MONO_DECISION_WINDOW_SECONDS sn icinde sag kanal veri uretmedi, kayit mono surduruluyor"
@@ -816,12 +824,47 @@ class AudioCaptureController {
         }
     }
 
-    private fun updateWavHeader(wavFile: File, channels: Int) {
+    /**
+     * RootAudioRecorder kendi ornekleme hizini (16k/48k/44.1k) WAV basligina yazar.
+     * Gecerli RIFF basligi zaten varsa ornekleme hizini bozma; yalnizca eksik/bozuksa onar.
+     */
+    internal fun ensureValidRootWavHeader(wavFile: File, fallbackSampleRate: Int = 16000) {
+        if (!wavFile.exists() || wavFile.length() <= 44L) return
+        val hasValidRiff = runCatching {
+            RandomAccessFile(wavFile, "r").use { raf ->
+                val header = ByteArray(44)
+                if (raf.read(header) < 44) return@use false
+                val isRiff = header[0] == 'R'.code.toByte() &&
+                    header[1] == 'I'.code.toByte() &&
+                    header[2] == 'F'.code.toByte() &&
+                    header[3] == 'F'.code.toByte() &&
+                    header[8] == 'W'.code.toByte() &&
+                    header[9] == 'A'.code.toByte() &&
+                    header[10] == 'V'.code.toByte() &&
+                    header[11] == 'E'.code.toByte()
+                val rate = (header[24].toInt() and 0xFF) or
+                    ((header[25].toInt() and 0xFF) shl 8) or
+                    ((header[26].toInt() and 0xFF) shl 16) or
+                    ((header[27].toInt() and 0xFF) shl 24)
+                val dataSize = (header[40].toInt() and 0xFF) or
+                    ((header[41].toInt() and 0xFF) shl 8) or
+                    ((header[42].toInt() and 0xFF) shl 16) or
+                    ((header[43].toInt() and 0xFF) shl 24)
+                isRiff && rate >= 8000 && dataSize > 0
+            }
+        }.getOrDefault(false)
+        if (!hasValidRiff) {
+            updateWavHeader(wavFile, 1, fallbackSampleRate)
+        }
+    }
+
+    private fun updateWavHeader(wavFile: File, channels: Int, sampleRate: Int = SAMPLE_RATE) {
         if (!wavFile.exists() || wavFile.length() < 44) return
 
+        val safeRate = sampleRate.coerceAtLeast(8000)
         val totalAudioLen = wavFile.length() - 44
         val totalDataLen = totalAudioLen + 36
-        val byteRate = SAMPLE_RATE * channels * 2
+        val byteRate = safeRate * channels * 2
 
         val header = ByteArray(44)
         header[0] = 'R'.code.toByte()
@@ -848,10 +891,10 @@ class AudioCaptureController {
         header[21] = 0
         header[22] = channels.toByte()
         header[23] = 0
-        header[24] = (SAMPLE_RATE and 0xff).toByte()
-        header[25] = ((SAMPLE_RATE shr 8) and 0xff).toByte()
-        header[26] = ((SAMPLE_RATE shr 16) and 0xff).toByte()
-        header[27] = ((SAMPLE_RATE shr 24) and 0xff).toByte()
+        header[24] = (safeRate and 0xff).toByte()
+        header[25] = ((safeRate shr 8) and 0xff).toByte()
+        header[26] = ((safeRate shr 16) and 0xff).toByte()
+        header[27] = ((safeRate shr 24) and 0xff).toByte()
         header[28] = (byteRate and 0xff).toByte()
         header[29] = ((byteRate shr 8) and 0xff).toByte()
         header[30] = ((byteRate shr 16) and 0xff).toByte()

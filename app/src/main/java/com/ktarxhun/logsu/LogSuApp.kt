@@ -117,8 +117,8 @@ class LogSuApp : Application() {
                 voipStartJob = appScope.launch {
                     delay(VOIP_START_DELAY_MS)
                     if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) return@launch
-                    if (isGsmCallBusy(audioManager)) {
-                        Log.d(TAG, "GSM aramasi suruyor, VoIP kaydi baslatilmiyor")
+                    if (isGsmCallBusy(audioManager) || CallMonitorService.isCallRecordingActive) {
+                        Log.d(TAG, "GSM veya baska arama kaydi suruyor, VoIP kaydi baslatilmiyor")
                         return@launch
                     }
                     if (CallMonitorService.isAmbientRecordingFlow.value) {
