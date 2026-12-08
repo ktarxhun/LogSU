@@ -1,6 +1,7 @@
 package com.ktarxhun.logsu.service
 
 import android.Manifest
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.Service
 import android.app.usage.UsageEvents
@@ -16,7 +17,9 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
 import android.util.Log
+import android.util.Size
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.ktarxhun.logsu.LogSuApp
@@ -98,16 +101,26 @@ class GuestGuardService : Service() {
             }
         }
 
-        fun startService(context: Context, triggerTileRefresh: Boolean = true) {
+        fun startService(context: Context, triggerTileRefresh: Boolean = true): Boolean {
+            val appCtx = context.applicationContext
             _isSessionActiveFlow.value = true
-            context.getSharedPreferences("logsu_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_guard_active", true).apply()
+            appCtx.getSharedPreferences("logsu_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_guard_active", true).apply()
             if (triggerTileRefresh) {
-                SystemProtectionTileService.requestRefresh(context)
+                SystemProtectionTileService.requestRefresh(appCtx)
             }
-            val intent = Intent(context, GuestGuardService::class.java).apply {
+            val intent = Intent(appCtx, GuestGuardService::class.java).apply {
                 action = ACTION_START_GUARD
             }
-            context.startForegroundService(intent)
+            return try {
+                appCtx.startForegroundService(intent)
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "GuestGuardService startForegroundService basarisiz oldu", e)
+                _isSessionActiveFlow.value = false
+                appCtx.getSharedPreferences("logsu_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_guard_active", false).apply()
+                SystemProtectionTileService.requestRefresh(appCtx)
+                false
+            }
         }
 
         fun stopService(context: Context, triggerTileRefresh: Boolean = true) {
@@ -138,6 +151,10 @@ class GuestGuardService : Service() {
     private var startSessionJob: Job? = null
     private var stopSessionJob: Job? = null
     private var foregroundWatchJob: Job? = null
+    private val sessionStarting = AtomicBoolean(false)
+    private val isDestroyedFlag = AtomicBoolean(false)
+    @Volatile
+    private var usedSpecialUseFallback = false
 
     private var clipboardManager: ClipboardManager? = null
     private var clipboardListener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -178,17 +195,20 @@ class GuestGuardService : Service() {
             if (!_isSessionActiveFlow.value) return
             val isInteractive = (getSystemService(PowerManager::class.java)?.isInteractive) != false
             if (!gracePeriodActive && isInteractive && (System.currentTimeMillis() - lastPhotoTime >= PERIODIC_PHOTO_INTERVAL_MS)) {
+                val sid = activeSessionId
                 lastPhotoTime = System.currentTimeMillis()
                 captureFrontPhoto("Periyodik Kontrol") { savedPath ->
-                    if (savedPath != null && activeSessionId > 0) {
+                    if (savedPath != null && sid > 0) {
                         serviceScope.launch {
-                            LogSuApp.instance.repository.logGuestEvent(
-                                GuestEvent(
-                                    sessionId = activeSessionId,
-                                    eventType = GuestEventType.PHOTO_CAPTURED,
-                                    mediaPath = savedPath
+                            runCatching {
+                                LogSuApp.instance.repository.logGuestEvent(
+                                    GuestEvent(
+                                        sessionId = sid,
+                                        eventType = GuestEventType.PHOTO_CAPTURED,
+                                        mediaPath = savedPath
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
                 }
@@ -239,17 +259,8 @@ class GuestGuardService : Service() {
     }
 
     private fun startGuestSession() {
-        if (!_isSessionActiveFlow.value) {
-            Log.w(TAG, "Emanet oturumu baslatma istegi pasif durumda geldi, yoksayildi")
-            return
-        }
-        gracePeriodActive = true
-        appSwitchCount = 0
-        clipboardCopyCount = 0
-        lastPhotoTime = 0
-        sessionStartTime = System.currentTimeMillis()
-
         val notification = buildNotification()
+        var fgsSpecialUseOnly = false
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 try {
@@ -261,6 +272,7 @@ class GuestGuardService : Service() {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     )
                 } catch (e: SecurityException) {
+                    fgsSpecialUseOnly = true
                     Log.w(TAG, "Camera/Microphone FGS type reddedildi, specialUse ile devam ediliyor", e)
                     startForeground(
                         2002,
@@ -283,7 +295,26 @@ class GuestGuardService : Service() {
             return
         }
 
-        Log.i(TAG, "Sistem Korumasi (Emanet Modu) baslatildi.")
+        if (!_isSessionActiveFlow.value) {
+            Log.w(TAG, "Emanet oturumu baslatma istegi pasif durumda geldi, servis hemen kapatiliyor")
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            stopSelf()
+            return
+        }
+
+        if (!sessionStarting.compareAndSet(false, true)) {
+            Log.w(TAG, "Emanet oturumu zaten aktif/baslatiliyor, yinelenen istek yoksayildi")
+            return
+        }
+
+        usedSpecialUseFallback = fgsSpecialUseOnly
+        gracePeriodActive = true
+        appSwitchCount = 0
+        clipboardCopyCount = 0
+        lastPhotoTime = 0
+        sessionStartTime = System.currentTimeMillis()
+
+        Log.i(TAG, "Sistem Korumasi (Emanet Modu) baslatildi (specialUseFallback=$fgsSpecialUseOnly).")
 
         registerScreenReceiver()
         setupClipboardListener()
@@ -291,73 +322,84 @@ class GuestGuardService : Service() {
         schedulePhotoTasks()
 
         startSessionJob = serviceScope.launch {
-            // Baslatma ve durdurma ayni kilitle serilestirilir; boylece yarim kalan
-            // baslatma mikrofon, ekran kaydi veya dokunma yakalamayi artik birakmaz.
-            sessionMutex.withLock {
-                if (!_isSessionActiveFlow.value) {
-                    Log.w(TAG, "Baslatma sirasinda oturum kapatildi, kaynak acilmadi")
-                    return@withLock
-                }
-                if (activeSessionId > 0) {
-                    Log.w(TAG, "Emanet oturumu zaten acik (ID=$activeSessionId), yinelenen baslatma yoksayildi")
-                    return@withLock
-                }
-                val repository = LogSuApp.instance?.repository
-                if (repository == null) {
-                    abortSessionStart("Depo erisilemiyor")
-                    return@withLock
-                }
-
-                val sessionId = try {
-                    repository.startGuestSession()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Emanet oturumu kaydedilemedi", e)
-                    abortSessionStart("Oturum kaydi olusturulamadi")
-                    return@withLock
-                }
-                activeSessionId = sessionId
-
-                val guestDir = getGuestRecordingsDir()
-                val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date(sessionStartTime))
-                val vFile = File(guestDir, "guest_${sessionId}_${timeStamp}.mp4")
-                val tFile = File(guestDir, "guest_${sessionId}_${timeStamp}.touch")
-                val aFile = File(guestDir, "guest_${sessionId}_${timeStamp}.wav")
-
-                videoFile = vFile
-                touchFile = tFile
-                audioFile = aFile
-
-                val isInteractive = (getSystemService(PowerManager::class.java)?.isInteractive) != false
-                screenController.setScreenInteractive(isInteractive)
-
-                touchController.startCapture(tFile, sessionStartTime)
-                if (RootShellManager.isRootAvailable()) {
-                    RootShellManager.execute("appops set ${RootShellManager.shellQuote(packageName)} GET_USAGE_STATS allow 2>/dev/null")
-                }
-                foregroundWatchJob?.cancel()
-                foregroundWatchJob = serviceScope.launch {
-                    watchForegroundApps()
-                }
-                coroutineScope {
-                    launch {
-                        runCatching { screenController.startRecording(this@GuestGuardService, vFile) }
-                            .onFailure { Log.e(TAG, "Ekran kaydi baslatilamadi", it) }
+            try {
+                // Baslatma ve durdurma ayni kilitle serilestirilir; boylece yarim kalan
+                // baslatma mikrofon, ekran kaydi veya dokunma yakalamayi artik birakmaz.
+                sessionMutex.withLock {
+                    if (!_isSessionActiveFlow.value) {
+                        Log.w(TAG, "Baslatma sirasinda oturum kapatildi, kaynak acilmadi")
+                        return@withLock
                     }
-                    launch {
-                        runCatching { audioController.startRecording(aFile, enableDualInternalMic = true) }
-                            .onFailure { Log.e(TAG, "Ses kaydi baslatilamadi", it) }
+                    if (activeSessionId > 0) {
+                        Log.w(TAG, "Emanet oturumu zaten acik (ID=$activeSessionId), yinelenen baslatma yoksayildi")
+                        return@withLock
+                    }
+                    val repository = LogSuApp.instance.repository
+
+                    val sessionId = try {
+                        repository.startGuestSession()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Emanet oturumu kaydedilemedi", e)
+                        abortSessionStart("Oturum kaydi olusturulamadi")
+                        return@withLock
+                    }
+                    activeSessionId = sessionId
+
+                    val guestDir = getGuestRecordingsDir()
+                    val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(sessionStartTime))
+                    val vFile = File(guestDir, "guest_${sessionId}_${timeStamp}.mp4")
+                    val tFile = File(guestDir, "guest_${sessionId}_${timeStamp}.touch")
+                    val aFile = File(guestDir, "guest_${sessionId}_${timeStamp}.wav")
+
+                    videoFile = vFile
+                    touchFile = tFile
+                    audioFile = aFile
+
+                    val isInteractive = (getSystemService(PowerManager::class.java)?.isInteractive) != false
+                    screenController.setScreenInteractive(isInteractive)
+
+                    touchController.startCapture(tFile, sessionStartTime)
+                    if (RootShellManager.isRootAvailable()) {
+                        RootShellManager.execute("appops set ${RootShellManager.shellQuote(packageName)} GET_USAGE_STATS allow 2>/dev/null")
+                    }
+                    foregroundWatchJob?.cancel()
+                    foregroundWatchJob = serviceScope.launch {
+                        watchForegroundApps()
+                    }
+                    coroutineScope {
+                        launch {
+                            runCatching { screenController.startRecording(this@GuestGuardService, vFile) }
+                                .onFailure { Log.e(TAG, "Ekran kaydi baslatilamadi", it) }
+                        }
+                        launch {
+                            // Mono ortam kaydi: hoparlor sesini etkileyen REMOTE_SUBMIX acilmaz.
+                            // Kilit ekranindan specialUse FGS ile baslandiysa root mono yedege gecer.
+                            runCatching {
+                                audioController.startRecording(
+                                    targetWavFile = aFile,
+                                    enableDualInternalMic = false,
+                                    useRootCapture = usedSpecialUseFallback,
+                                    rootApkPath = packageCodePath,
+                                    rootCaptureMode = "ambient"
+                                )
+                            }.onFailure { Log.e(TAG, "Ses kaydi baslatilamadi", it) }
+                        }
+                    }
+
+                    if (!_isSessionActiveFlow.value) {
+                        Log.w(TAG, "Baslatma sirasinda durdurma istendi, oturum geri aliniyor")
+                        closeSessionResourcesAndRecord()
                     }
                 }
-
-                if (!_isSessionActiveFlow.value) {
-                    Log.w(TAG, "Baslatma sirasinda durdurma istendi, oturum geri aliniyor")
-                    closeSessionResourcesAndRecord()
-                }
+            } catch (e: Exception) {
+                sessionStarting.set(false)
+                throw e
             }
         }
     }
 
     private fun stopGuestSession() {
+        sessionStarting.set(false)
         _isSessionActiveFlow.value = false
         getSharedPreferences("logsu_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_guard_active", false).apply()
         SystemProtectionTileService.requestRefresh(this)
@@ -369,6 +411,7 @@ class GuestGuardService : Service() {
         unregisterScreenReceiver()
         removeClipboardListener()
         touchController.stopCapture()
+        audioController.requestStop()
 
         stopSessionJob = serviceScope.launch {
             try {
@@ -419,32 +462,38 @@ class GuestGuardService : Service() {
 
         try {
             if (closingSessionId > 0) {
-                val repository = LogSuApp.instance?.repository
-                if (repository != null) {
-                    try {
-                        val session = repository.getGuestSessionById(closingSessionId)
-                        if (session != null) {
-                            val updated = session.copy(
-                                endTime = System.currentTimeMillis(),
-                                totalAppSwitches = switches,
-                                totalClipboardCopies = copies,
-                                videoFilePath = vFile?.takeIf { it.exists() && it.length() > 1024 }?.absolutePath,
-                                touchFilePath = tFile?.takeIf { it.exists() && it.length() > 0 }?.absolutePath,
-                                audioFilePath = aFile?.takeIf { it.exists() && it.length() > 44 }?.absolutePath,
-                                isActive = false
-                            )
-                            repository.updateGuestSession(updated)
-                        }
-                    } catch (e: Exception) {
-                        Log.e(TAG, "Oturum guncelleme hatasi: ID $closingSessionId", e)
-                    } finally {
-                        runCatching { repository.closeActiveGuestSession(closingSessionId) }
+                val repository = LogSuApp.instance.repository
+                try {
+                    val session = repository.getGuestSessionById(closingSessionId)
+                    if (session != null) {
+                        val validVideo = vFile?.takeIf { it.exists() && it.length() > 1024L }
+                        val validTouch = tFile?.takeIf { it.exists() && it.length() > 0L }
+                        val validAudio = aFile?.takeIf { it.exists() && it.length() > 44L }
+                        if (validVideo == null) runCatching { vFile?.delete() }
+                        if (validTouch == null) runCatching { tFile?.delete() }
+                        if (validAudio == null) runCatching { aFile?.delete() }
+
+                        val updated = session.copy(
+                            endTime = System.currentTimeMillis(),
+                            totalAppSwitches = switches,
+                            totalClipboardCopies = copies,
+                            videoFilePath = validVideo?.absolutePath,
+                            touchFilePath = validTouch?.absolutePath,
+                            audioFilePath = validAudio?.absolutePath,
+                            isActive = false
+                        )
+                        repository.updateGuestSession(updated)
                     }
-                    Log.i(TAG, "Emanet Modu kapatildi, oturum kaydedildi: ID $closingSessionId")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Oturum guncelleme hatasi: ID $closingSessionId", e)
+                } finally {
+                    runCatching { repository.closeActiveGuestSession(closingSessionId) }
                 }
+                Log.i(TAG, "Emanet Modu kapatildi, oturum kaydedildi: ID $closingSessionId")
             }
         } finally {
             activeSessionId = 0
+            sessionStarting.set(false)
         }
     }
 
@@ -494,13 +543,15 @@ class GuestGuardService : Service() {
                         captureFrontPhoto("Kilit Açıldı") { savedPath ->
                             if (savedPath != null && sid > 0) {
                                 serviceScope.launch {
-                                    LogSuApp.instance.repository.logGuestEvent(
-                                        GuestEvent(
-                                            sessionId = sid,
-                                            eventType = GuestEventType.PHOTO_CAPTURED,
-                                            mediaPath = savedPath
+                                    runCatching {
+                                        LogSuApp.instance.repository.logGuestEvent(
+                                            GuestEvent(
+                                                sessionId = sid,
+                                                eventType = GuestEventType.PHOTO_CAPTURED,
+                                                mediaPath = savedPath
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
@@ -513,7 +564,7 @@ class GuestGuardService : Service() {
             addAction(Intent.ACTION_SCREEN_ON)
             addAction(Intent.ACTION_USER_PRESENT)
         }
-        registerReceiver(screenReceiver, filter)
+        ContextCompat.registerReceiver(this, screenReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
     }
 
     private fun unregisterScreenReceiver() {
@@ -529,13 +580,17 @@ class GuestGuardService : Service() {
         clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
             if (!_isSessionActiveFlow.value || activeSessionId <= 0) return@OnPrimaryClipChangedListener
 
-            val clip = clipboardManager?.primaryClip
-            if (clip != null && clip.itemCount > 0) {
-                val text = clip.getItemAt(0).coerceToText(this).toString()
-                if (text.isNotBlank()) {
-                    clipboardCopyCount++
-                    val sid = activeSessionId
-                    serviceScope.launch {
+            val text = runCatching {
+                val clip = clipboardManager?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0)?.coerceToText(this)?.toString()
+                } else null
+            }.getOrNull()
+            if (!text.isNullOrBlank()) {
+                clipboardCopyCount++
+                val sid = activeSessionId
+                serviceScope.launch {
+                    runCatching {
                         val event = GuestEvent(
                             sessionId = sid,
                             eventType = GuestEventType.CLIPBOARD_COPIED,
@@ -567,28 +622,32 @@ class GuestGuardService : Service() {
             lastPhotoTime = now
             captureFrontPhoto(appLabel) { savedPath ->
                 serviceScope.launch {
+                    runCatching {
+                        LogSuApp.instance.repository.logGuestEvent(
+                            GuestEvent(
+                                sessionId = sid,
+                                eventType = GuestEventType.APP_OPENED,
+                                targetPackage = packageName,
+                                appLabel = appLabel,
+                                mediaPath = savedPath
+                            )
+                        )
+                    }
+                }
+            }
+        } else {
+            serviceScope.launch {
+                runCatching {
                     LogSuApp.instance.repository.logGuestEvent(
                         GuestEvent(
                             sessionId = sid,
                             eventType = GuestEventType.APP_OPENED,
                             targetPackage = packageName,
                             appLabel = appLabel,
-                            mediaPath = savedPath
+                            mediaPath = null
                         )
                     )
                 }
-            }
-        } else {
-            serviceScope.launch {
-                LogSuApp.instance.repository.logGuestEvent(
-                    GuestEvent(
-                        sessionId = sid,
-                        eventType = GuestEventType.APP_OPENED,
-                        targetPackage = packageName,
-                        appLabel = appLabel,
-                        mediaPath = null
-                    )
-                )
             }
         }
     }
@@ -625,18 +684,18 @@ class GuestGuardService : Service() {
         val callbackCalled = AtomicBoolean(false)
         val activeCamera = AtomicReference<CameraDevice?>(null)
         val activeSession = AtomicReference<CameraCaptureSession?>(null)
-        var imageReader: ImageReader? = null
+        val activeImageReader = AtomicReference<ImageReader?>(null)
+        var timeoutRunnable: Runnable? = null
 
-        // Tum kaynaklari tek yerden kapatir; yarim kalan yakalamada kamera acik kalmaz.
         fun releaseCameraResources() {
             cameraReleaseAction.set(null)
+            timeoutRunnable?.let { handler.removeCallbacks(it) }
+            timeoutRunnable = null
             runCatching { activeSession.getAndSet(null)?.close() }
             runCatching { activeCamera.getAndSet(null)?.close() }
-            runCatching { imageReader?.close() }
-            imageReader = null
+            runCatching { activeImageReader.getAndSet(null)?.close() }
         }
 
-        // Tum cikis yollari buradan gecer; onFinished en fazla bir kez cagrilir.
         fun finishWith(path: String?) {
             if (callbackCalled.compareAndSet(false, true)) {
                 releaseCameraResources()
@@ -648,28 +707,37 @@ class GuestGuardService : Service() {
         cameraReleaseAction.set { finishWith(null) }
 
         try {
-            val frontCameraId = cameraManager.cameraIdList.firstOrNull { id ->
+            var frontCameraId: String? = null
+            var frontChars: CameraCharacteristics? = null
+            for (id in cameraManager.cameraIdList) {
                 val chars = cameraManager.getCameraCharacteristics(id)
-                chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT
+                if (chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_FRONT) {
+                    frontCameraId = id
+                    frontChars = chars
+                    break
+                }
             }
-            if (frontCameraId == null) {
+            if (frontCameraId == null || frontChars == null) {
                 finishWith(null)
                 return
             }
 
-            val reader = ImageReader.newInstance(640, 480, ImageFormat.JPEG, 2)
-            imageReader = reader
+            val jpegSize = selectBestJpegSize(frontChars)
+            val sensorOrientation = frontChars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+            val reader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+            activeImageReader.set(reader)
 
-            // Kamera cevap vermezse kaynagin kilitlenmemesi icin guvenlik zaman asimi
-            handler.postDelayed({
+            val timeout = Runnable {
                 if (!callbackCalled.get()) {
                     Log.w(TAG, "On kamera zaman asimina ugradi")
                     finishWith(null)
                 }
-            }, 5000)
+            }
+            timeoutRunnable = timeout
+            handler.postDelayed(timeout, 5000)
 
             reader.setOnImageAvailableListener({ imageReaderRef ->
-                val image = imageReaderRef.acquireLatestImage()
+                val image = runCatching { imageReaderRef.acquireLatestImage() }.getOrNull()
                 var savedPath: String? = null
                 if (image != null) {
                     try {
@@ -679,7 +747,7 @@ class GuestGuardService : Service() {
                         FileOutputStream(photoFile).use { it.write(bytes) }
                         if (photoFile.exists() && photoFile.length() > 0) {
                             savedPath = photoFile.absolutePath
-                            Log.i(TAG, "Sessiz on kamera fotografi kaydedildi: ${photoFile.name} ($contextTag)")
+                            Log.i(TAG, "On kamera fotografi kaydedildi: ${photoFile.name} ($contextTag)")
                         }
                     } catch (e: Exception) {
                         Log.e(TAG, "Fotograf dosyaya yazilamadi", e)
@@ -700,8 +768,13 @@ class GuestGuardService : Service() {
                     try {
                         val captureBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                             addTarget(reader.surface)
+                            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                             set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                            set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+                            set(CaptureRequest.JPEG_ORIENTATION, sensorOrientation)
                         }
+                        @Suppress("DEPRECATION")
                         camera.createCaptureSession(listOf(reader.surface), object : CameraCaptureSession.StateCallback() {
                             override fun onConfigured(session: CameraCaptureSession) {
                                 if (callbackCalled.get()) {
@@ -711,8 +784,13 @@ class GuestGuardService : Service() {
                                 activeSession.set(session)
                                 try {
                                     session.capture(captureBuilder.build(), object : CameraCaptureSession.CaptureCallback() {
-                                        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
-                                            super.onCaptureCompleted(s, r, result)
+                                        override fun onCaptureFailed(
+                                            session: CameraCaptureSession,
+                                            request: CaptureRequest,
+                                            failure: CaptureFailure
+                                        ) {
+                                            Log.w(TAG, "Kamera yakalama basarisiz (reason=${failure.reason})")
+                                            finishWith(null)
                                         }
                                     }, handler)
                                 } catch (e: Exception) {
@@ -734,9 +812,22 @@ class GuestGuardService : Service() {
                 override fun onError(camera: CameraDevice, error: Int) { finishWith(null) }
             }, handler)
         } catch (e: Exception) {
-            Log.e(TAG, "Sessiz kamera yakalama hatasi", e)
+            Log.e(TAG, "Kamera yakalama hatasi", e)
             finishWith(null)
         }
+    }
+
+    private fun selectBestJpegSize(chars: CameraCharacteristics): Size {
+        val sizes = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            ?.getOutputSizes(ImageFormat.JPEG)
+            ?.filter { it.width > 0 && it.height > 0 }
+            .orEmpty()
+        if (sizes.isEmpty()) return Size(640, 480)
+        // 640x480 ve uzeri en kucuk desteklenen cozunurlugu sec; yoksa en buyuk destekleneni kullan.
+        return sizes.filter { it.width >= 640 && it.height >= 480 }
+            .minByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: sizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: Size(640, 480)
     }
 
     private fun buildNotification(): Notification {
@@ -750,8 +841,20 @@ class GuestGuardService : Service() {
             .build()
     }
 
+    private fun hasUsageStatsAccess(): Boolean {
+        val appOps = getSystemService(Context.APP_OPS_SERVICE) as? AppOpsManager ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        } else {
+            @Suppress("DEPRECATION")
+            appOps.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), packageName)
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
     private suspend fun watchForegroundApps() {
         var lastForegroundPkg: String? = null
+        var lastQueryTimeMs = System.currentTimeMillis() - 2000L
         val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as? UsageStatsManager
         val powerManager = getSystemService(PowerManager::class.java)
 
@@ -759,11 +862,14 @@ class GuestGuardService : Service() {
             delay(2000L)
             if (powerManager?.isInteractive == false) continue
 
+            val usageAccessGranted = usageStatsManager != null && hasUsageStatsAccess()
             var detectedPkg: String? = null
-            if (usageStatsManager != null) {
+            if (usageAccessGranted && usageStatsManager != null) {
                 runCatching {
                     val now = System.currentTimeMillis()
-                    val events = usageStatsManager.queryEvents(now - 5000L, now)
+                    val queryStart = (lastQueryTimeMs - 500L).coerceAtLeast(now - 10_000L)
+                    lastQueryTimeMs = now
+                    val events = usageStatsManager.queryEvents(queryStart, now)
                     val ev = UsageEvents.Event()
                     while (events.hasNextEvent()) {
                         events.getNextEvent(ev)
@@ -778,9 +884,8 @@ class GuestGuardService : Service() {
                         }
                     }
                 }
-            }
-
-            if (detectedPkg.isNullOrBlank() && RootShellManager.isRootAvailable()) {
+            } else if (RootShellManager.isRootAvailable()) {
+                // Yalnizca UsageStats izni yoksa root dumpsys yedegine dus; aksi halde 2 sn'de bir system_server'i yorma.
                 val out = RootShellManager.executeSingle(
                     "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity' | head -n 1"
                 )
@@ -810,6 +915,10 @@ class GuestGuardService : Service() {
     }
 
     override fun onDestroy() {
+        if (!isDestroyedFlag.compareAndSet(false, true)) {
+            super.onDestroy()
+            return
+        }
         foregroundWatchJob?.cancel()
         foregroundWatchJob = null
         cancelPhotoTasks()
@@ -819,18 +928,35 @@ class GuestGuardService : Service() {
         _isSessionActiveFlow.value = false
         getSharedPreferences("logsu_prefs", Context.MODE_PRIVATE).edit().putBoolean("is_guard_active", false).apply()
 
+        val hadPendingCleanup = activeSessionId > 0 || startSessionJob?.isActive == true || audioController.isActiveRecording()
+        audioController.requestStop()
+        touchController.stopCapture()
         startSessionJob?.cancel()
         startSessionJob = null
 
-        // Servis yok edilirken kayit kontrolculeri kosulsuz kapatilir. Ana thread'de runBlocking
-        // kullanilmaz; kapatma mevcut stopGuestSession akisina (NonCancellable + IO) birakilir.
-        stopGuestSession()
+        val pendingStop = stopSessionJob
+        stopSessionJob = null
+        instance = null
+
+        if (hadPendingCleanup && pendingStop?.isActive != true) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                sessionMutex.withLock {
+                    runCatching { closeSessionResourcesAndRecord() }
+                }
+                serviceScope.cancel()
+            }
+        } else if (pendingStop?.isActive == true) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching { pendingStop.join() }
+                serviceScope.cancel()
+            }
+        } else {
+            serviceScope.cancel()
+        }
 
         cameraThread?.quitSafely()
         cameraThread = null
         cameraHandler = null
-        stopSessionJob = null
-        instance = null
         super.onDestroy()
     }
 }

@@ -2,6 +2,7 @@ package com.ktarxhun.logsu.service
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
@@ -36,7 +37,9 @@ class GuardTileLaunchActivity : Activity() {
             overridePendingTransition(0, 0)
         }
 
-        GuestGuardService.startService(applicationContext, triggerTileRefresh = true)
+        runCatching {
+            GuestGuardService.startService(applicationContext, triggerTileRefresh = true)
+        }
 
         window.decorView.postDelayed({
             if (!isFinishing && !isDestroyed) {
@@ -49,5 +52,12 @@ class GuardTileLaunchActivity : Activity() {
                 }
             }
         }, 150L)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (!isFinishing && !isDestroyed) {
+            finish()
+        }
     }
 }

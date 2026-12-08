@@ -44,7 +44,7 @@ android {
         jvmTarget = "17"
         freeCompilerArgs += listOf(
             "-P",
-            "plugin:androidx.compose.compiler.plugins.kotlin:experimentalStrongSkipping=true"
+            "plugin:androidx.compose.compiler.plugins.kotlin:strongSkipping=true"
         )
     }
 
@@ -114,6 +114,7 @@ dependencies {
     implementation("androidx.camera:camera-core:$cameraVersion")
     implementation("androidx.camera:camera-camera2:$cameraVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraVersion")
+    implementation("androidx.exifinterface:exifinterface:1.3.7")
 
     // JSON
     implementation("com.google.code.gson:gson:2.11.0")

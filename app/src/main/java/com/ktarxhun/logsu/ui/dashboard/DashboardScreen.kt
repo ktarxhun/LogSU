@@ -81,7 +81,15 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
                                 )
                                 .clickable(enabled = !isRootGranted) {
                                     scope.launch {
-                                        isRootGranted = RootShellManager.ensureRootInteractive()
+                                        val granted = RootShellManager.ensureRootInteractive()
+                                        isRootGranted = granted
+                                        if (!granted) {
+                                            Toast.makeText(
+                                                context,
+                                                "Root erişimi alınamadı. Magisk/KernelSU iznini kontrol edin.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
                                     }
                                 }
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
@@ -234,7 +242,15 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
             isRootGranted = isRootGranted,
             onRequestRoot = {
                 scope.launch {
-                    isRootGranted = RootShellManager.ensureRootInteractive()
+                    val granted = RootShellManager.ensureRootInteractive()
+                    isRootGranted = granted
+                    if (!granted) {
+                        Toast.makeText(
+                            context,
+                            "Root erişimi alınamadı. Magisk/KernelSU iznini kontrol edin.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             },
             onDismiss = { showSettings = false }

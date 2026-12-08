@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.system.Os
 import android.util.DisplayMetrics
 import androidx.annotation.RequiresApi
@@ -50,7 +51,7 @@ object RootDisplayRecorder {
         val maxDurationMs = args.getOrNull(6)?.toLongOrNull()
             ?.takeIf { it in 1_000L..86_400_000L }
             ?: DEFAULT_MAX_DURATION_MS
-        val startTimeMs = System.currentTimeMillis()
+        val startTimeMs = SystemClock.elapsedRealtime()
 
         try {
             Looper.prepareMainLooper()
@@ -141,7 +142,7 @@ object RootDisplayRecorder {
             fun requestEos(reason: String) {
                 System.err.println(reason)
                 eosSignaled = true
-                eosDeadlineMs = System.currentTimeMillis() + 2000L
+                eosDeadlineMs = SystemClock.elapsedRealtime() + 2000L
                 try {
                     encoder.signalEndOfInputStream()
                 } catch (e: Exception) {
@@ -151,7 +152,7 @@ object RootDisplayRecorder {
 
             while (true) {
                 if (!eosSignaled) {
-                    val now = System.currentTimeMillis()
+                    val now = SystemClock.elapsedRealtime()
                     if (stopFile.exists()) {
                         requestEos("Durma bayragi goruldu, kayit kapatiliyor.")
                     } else if (now - startTimeMs >= maxDurationMs) {
@@ -169,7 +170,7 @@ object RootDisplayRecorder {
                     }
                 }
 
-                if (eosSignaled && System.currentTimeMillis() > eosDeadlineMs) {
+                if (eosSignaled && SystemClock.elapsedRealtime() > eosDeadlineMs) {
                     break
                 }
 
@@ -295,6 +296,7 @@ object RootDisplayRecorder {
             setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel5)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             setInteger(MediaFormat.KEY_PRIORITY, 1)
+            setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 500_000L)
         }
 

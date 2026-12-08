@@ -8,7 +8,9 @@ import android.media.MediaMuxer
 import android.os.Build
 import android.os.PowerManager
 import android.os.Process
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.WindowManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -20,10 +22,31 @@ class ScreenRecordController {
     companion object {
         private const val TAG = "ScreenRecordController"
         private const val MAX_RECORD_DURATION_MS = 60L * 60L * 1000L
+        private const val MAX_CONSECUTIVE_FAILURES = 5
+        private const val MAX_SHORT_SIDE_PX = 1080
         private val SEGMENT_NAME_REGEX = Regex(""".*_seg\d+\.mp4""")
+        private val STOP_FLAG_REGEX = Regex("""rec_stop_\d+\.flag""")
+
+        internal fun normalizeVideoDimensions(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
+            val safeW = rawWidth.coerceAtLeast(240)
+            val safeH = rawHeight.coerceAtLeast(320)
+            val portraitW = minOf(safeW, safeH)
+            val portraitH = maxOf(safeW, safeH)
+            val scale = if (portraitW > MAX_SHORT_SIDE_PX) {
+                MAX_SHORT_SIDE_PX.toFloat() / portraitW.toFloat()
+            } else {
+                1f
+            }
+            val scaledW = ((portraitW * scale).toInt() and 1.inv()).coerceAtLeast(240)
+            val scaledH = ((portraitH * scale).toInt() and 1.inv()).coerceAtLeast(320)
+            return scaledW to scaledH
+        }
     }
 
     private val stateMutex = Mutex()
+    private val activeProcessLock = Any()
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var shouldRecord = false
     @Volatile
@@ -41,47 +64,58 @@ class ScreenRecordController {
     }
 
     /**
-     * Root yetkisiyle arka planda sürekli ekran kaydı başlatır.
-     * Android 13+ üzerinde VirtualDisplay tabanlı RootDisplayRecorder ile tüm korumalı katmanlar dahil
-     * 180sn sınırına takılmadan kayıt alır; gerekirse native screenrecord yedeğine geçer.
+     * Root yetkisiyle arka planda surekli ekran kaydi baslatir.
+     * Android 14+ uzerinde VirtualDisplay tabanli RootDisplayRecorder kullanir,
+     * desteklenmeyen ortamlarda native screenrecord yedegine gecer.
      */
     suspend fun startRecording(
         context: Context,
         outputFile: File,
         bitRate: Int = 10000000,
-        size: String = "1080x2400"
+        size: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         stateMutex.withLock {
             if (shouldRecord) return@withContext true
 
+            if (!RootShellManager.isRootAvailable()) {
+                Log.w(TAG, "Root yetkisi yok, ekran kaydi baslatilamadi")
+                return@withContext false
+            }
+
             targetOutputFile = outputFile
             segmentFiles.clear()
-            activeStopFile = null
+            synchronized(activeProcessLock) {
+                activeStopFile = null
+                activePid = -1
+            }
             shouldRecord = true
 
-            // Yalnızca takılı kalmış eski screenrecord süreci varsa temizle
+            // Yalnizca takili kalmis eski screenrecord sureci varsa temizle
             RootShellManager.execute("if pidof screenrecord >/dev/null 2>&1; then killall -2 screenrecord 2>/dev/null; sleep 0.2; fi")
-            // Onceki cokmelerden kalan root kaydedicileri ve artik segmentleri de temizle
-            cleanupOrphanedRecorders(outputFile)
+            cleanupOrphanedRecorders(context, outputFile)
 
             val powerManager = context.getSystemService(PowerManager::class.java)
             val apkPath = context.packageCodePath
-            val sizeParts = size.split("x")
-            val width = sizeParts.getOrNull(0)?.toIntOrNull() ?: 1080
-            val height = sizeParts.getOrNull(1)?.toIntOrNull() ?: 2400
+            val (width, height) = resolveRecordingDimensions(context, size)
+            val resolvedSize = "${width}x${height}"
 
             val nativeTimeLimitArg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) "0" else "180"
             val appPid = Process.myPid()
 
-            supervisorJob = CoroutineScope(Dispatchers.IO).launch {
+            supervisorJob = controllerScope.launch {
                 var partIdx = 0
+                var consecutiveFailures = 0
                 var useVirtualDisplay = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !apkPath.isNullOrBlank()
 
                 while (shouldRecord && isActive) {
-                    // Ekran kapaliyken veya etkilesimsizken bekle
                     if (!isScreenInteractive || (powerManager?.isInteractive == false)) {
                         delay(250)
                         continue
+                    }
+
+                    if (!RootShellManager.isRootAvailable()) {
+                        Log.w(TAG, "Root kabugu erisilemez, ekran kaydi dongusu durduruluyor")
+                        break
                     }
 
                     val segFile = File(
@@ -89,17 +123,22 @@ class ScreenRecordController {
                         "${outputFile.nameWithoutExtension}_seg${partIdx++}.mp4"
                     )
                     val errFile = File(context.cacheDir, "screenrecord_err.log")
-                    // Durma bayragi cache yerine filesDir altinda tutulur; cache temizligi kaydediciyi kilitlemesin.
                     val stopFile = File(context.filesDir, "rec_stop_${System.nanoTime()}.flag")
-                    segmentFiles.add(segFile)
 
                     val usingDisplayRecorder = useVirtualDisplay
                     val cmd = if (usingDisplayRecorder) {
-                        activeStopFile = stopFile
-                        "rm -f ${RootShellManager.shellQuote(stopFile.absolutePath)}; CLASSPATH=${RootShellManager.shellQuote(apkPath!!)} app_process /system/bin com.ktarxhun.logsu.root.RootDisplayRecorder ${RootShellManager.shellQuote(segFile.absolutePath)} $width $height $bitRate ${RootShellManager.shellQuote(stopFile.absolutePath)} $appPid $MAX_RECORD_DURATION_MS >/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
+                        synchronized(activeProcessLock) { activeStopFile = stopFile }
+                        "rm -f ${RootShellManager.shellQuote(stopFile.absolutePath)}; " +
+                            "CLASSPATH=${RootShellManager.shellQuote(apkPath!!)} app_process /system/bin " +
+                            "com.ktarxhun.logsu.root.RootDisplayRecorder " +
+                            "${RootShellManager.shellQuote(segFile.absolutePath)} $width $height $bitRate " +
+                            "${RootShellManager.shellQuote(stopFile.absolutePath)} $appPid $MAX_RECORD_DURATION_MS " +
+                            ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
                     } else {
-                        activeStopFile = null
-                        "screenrecord --bit-rate $bitRate --size $size --time-limit $nativeTimeLimitArg ${RootShellManager.shellQuote(segFile.absolutePath)} >/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
+                        synchronized(activeProcessLock) { activeStopFile = null }
+                        "screenrecord --bit-rate $bitRate --size $resolvedSize --time-limit $nativeTimeLimitArg " +
+                            "${RootShellManager.shellQuote(segFile.absolutePath)} " +
+                            ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
                     }
 
                     val pidStr = RootShellManager.executeSingle(cmd).trim()
@@ -111,62 +150,100 @@ class ScreenRecordController {
                                 stopActiveRecorderProcess(pid, if (usingDisplayRecorder) stopFile else null)
                             }
                         }
-                        activeStopFile = null
-                        activePid = -1
+                        synchronized(activeProcessLock) {
+                            activeStopFile = null
+                            activePid = -1
+                        }
                         break
                     }
 
                     if (pid <= 0) {
                         Log.e(TAG, "Ekran kaydi PID alinamadi: '$pidStr'")
+                        synchronized(activeProcessLock) {
+                            activeStopFile = null
+                            activePid = -1
+                        }
                         if (usingDisplayRecorder) {
                             useVirtualDisplay = false
-                            activeStopFile = null
+                        } else {
+                            consecutiveFailures++
+                            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                                Log.e(TAG, "Ekran kaydi ust uste $consecutiveFailures kez basarisiz oldu, deneme birakiliyor")
+                                break
+                            }
                         }
-                        delay(300)
+                        delay(500L * consecutiveFailures.coerceAtLeast(1))
                         continue
                     }
 
-                    activePid = pid
-                    Log.i(TAG, "Ekran kaydi baslatildi (${if (usingDisplayRecorder) "VirtualDisplay" else "screenrecord"}): PID=$pid, dosya=${segFile.name}")
+                    segmentFiles.add(segFile)
+                    synchronized(activeProcessLock) {
+                        activePid = pid
+                        activeStopFile = if (usingDisplayRecorder) stopFile else null
+                    }
+                    Log.i(
+                        TAG,
+                        "Ekran kaydi baslatildi (${if (usingDisplayRecorder) "VirtualDisplay" else "screenrecord"}): " +
+                            "PID=$pid, cozunurluk=$resolvedSize, dosya=${segFile.name}"
+                    )
 
-                    // Surec calistigi surece izle (250ms periyot, ekran kapanirsa hemen duraklat)
                     var tickCount = 0
                     while (shouldRecord && isActive) {
                         delay(250)
                         if (!isScreenInteractive || (powerManager?.isInteractive == false)) {
                             Log.i(TAG, "Ekran kapandi, segment kaydi duraklatiliyor: PID=$pid")
-                            stopActiveRecorderProcess(pid, activeStopFile)
-                            activePid = -1
-                            activeStopFile = null
-                            RootShellManager.execute("chmod 666 '${segFile.absolutePath}' 2>/dev/null")
+                            val claimed = claimActiveProcess()
+                            if (claimed.first > 0 || claimed.second != null) {
+                                withContext(NonCancellable) {
+                                    stopActiveRecorderProcess(claimed.first, claimed.second)
+                                }
+                            }
+                            RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(segFile.absolutePath)} 2>/dev/null")
                             break
                         }
                         tickCount++
                         if (tickCount % 4 == 0) {
-                            val alive = RootShellManager.executeSingle("if [ -d /proc/$pid ]; then echo 1; else echo 0; fi").trim()
-                            if (alive != "1") {
+                            if (!RootShellManager.isProcessAlive(pid)) {
                                 break
                             }
                         }
                     }
 
-                    if (activePid > 0) {
-                        activePid = -1
-                        RootShellManager.execute("chmod 666 '${segFile.absolutePath}' 2>/dev/null")
+                    val cleared = synchronized(activeProcessLock) {
+                        if (activePid == pid) {
+                            activePid = -1
+                            activeStopFile = null
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (cleared) {
+                        RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(segFile.absolutePath)} 2>/dev/null")
                     }
 
                     val isScreenOn = isScreenInteractive && (powerManager?.isInteractive != false)
-                    if (shouldRecord && isScreenOn && (!segFile.exists() || segFile.length() <= 1024L)) {
-                        val errMsg = RootShellManager.executeSingle("cat '${errFile.absolutePath}' 2>/dev/null").trim()
+                    val producedValidSegment = segFile.exists() && segFile.length() > 1024L
+                    if (producedValidSegment) {
+                        consecutiveFailures = 0
+                    } else if (shouldRecord && isScreenOn) {
+                        val errMsg = RootShellManager.executeSingle(
+                            "cat ${RootShellManager.shellQuote(errFile.absolutePath)} 2>/dev/null"
+                        ).trim()
                         if (errMsg.isNotEmpty()) {
                             Log.w(TAG, "Ekran kaydi erken cikti: $errMsg")
                         }
                         if (usingDisplayRecorder) {
                             Log.w(TAG, "VirtualDisplay kaydedici basarisiz, native screenrecord yedegine geciliyor")
                             useVirtualDisplay = false
-                            activeStopFile = null
+                        } else {
+                            consecutiveFailures++
+                            if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                                Log.e(TAG, "Ekran kaydi ust uste $consecutiveFailures kez bos cikti, durduruluyor")
+                                break
+                            }
                         }
-                        delay(250)
+                        delay(500L * consecutiveFailures.coerceAtLeast(1))
                     }
                 }
             }
@@ -174,60 +251,100 @@ class ScreenRecordController {
         }
     }
 
-    /**
-     * Onceki cokme veya zorla kapatma sonrasi ayakta kalan root kaydedicileri oldurur
-     * ve artik segment dosyalarini temizler. Boylece ayni anda iki kaydedici calismaz.
-     */
-    private suspend fun cleanupOrphanedRecorders(outputFile: File) {
-        // Karakter sinifi kullanimi, pkill'in kendi komut satirini eslemesini engeller
+    private fun resolveRecordingDimensions(context: Context, explicitSize: String?): Pair<Int, Int> {
+        if (!explicitSize.isNullOrBlank()) {
+            val parts = explicitSize.split("x")
+            val w = parts.getOrNull(0)?.toIntOrNull()
+            val h = parts.getOrNull(1)?.toIntOrNull()
+            if (w != null && h != null && w >= 240 && h >= 320) {
+                return normalizeVideoDimensions(w, h)
+            }
+        }
+        return try {
+            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                normalizeVideoDimensions(bounds.width(), bounds.height())
+            } else if (wm != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(metrics)
+                normalizeVideoDimensions(metrics.widthPixels, metrics.heightPixels)
+            } else {
+                1080 to 2400
+            }
+        } catch (_: Exception) {
+            1080 to 2400
+        }
+    }
+
+    private fun claimActiveProcess(): Pair<Int, File?> {
+        return synchronized(activeProcessLock) {
+            val p = activePid
+            val f = activeStopFile
+            activePid = -1
+            activeStopFile = null
+            p to f
+        }
+    }
+
+    private suspend fun cleanupOrphanedRecorders(context: Context, outputFile: File) {
         runCatching {
             RootShellManager.execute(
                 "pkill -f 'com.ktarxhun.logsu.root.RootDisplayRecor[d]er' 2>/dev/null; true"
             )
         }.onFailure { Log.w(TAG, "Artik root kaydedici temizligi basarisiz", it) }
 
-        val parent = outputFile.parentFile ?: return
         val cutoff = System.currentTimeMillis() - 10L * 60L * 1000L
-        val stale = runCatching {
-            parent.listFiles { file ->
-                file.isFile && SEGMENT_NAME_REGEX.matches(file.name) && file.lastModified() < cutoff
-            }
-        }.getOrNull() ?: return
 
-        for (file in stale) {
+        val parent = outputFile.parentFile
+        if (parent != null) {
+            val staleSegments = runCatching {
+                parent.listFiles { file ->
+                    file.isFile && SEGMENT_NAME_REGEX.matches(file.name) && file.lastModified() < cutoff
+                }
+            }.getOrNull().orEmpty()
+            for (file in staleSegments) {
+                runCatching {
+                    RootShellManager.execute("rm -f ${RootShellManager.shellQuote(file.absolutePath)} 2>/dev/null")
+                }.onFailure { Log.w(TAG, "Artik segment silinemedi: ${file.name}", it) }
+            }
+        }
+
+        val staleFlags = runCatching {
+            context.filesDir.listFiles { file ->
+                file.isFile && STOP_FLAG_REGEX.matches(file.name) && file.lastModified() < cutoff
+            }
+        }.getOrNull().orEmpty()
+        for (flag in staleFlags) {
             runCatching {
-                RootShellManager.execute("rm -f ${RootShellManager.shellQuote(file.absolutePath)} 2>/dev/null")
-            }.onFailure { Log.w(TAG, "Artik segment silinemedi: ${file.name}", it) }
+                if (!flag.delete()) {
+                    RootShellManager.execute("rm -f ${RootShellManager.shellQuote(flag.absolutePath)} 2>/dev/null")
+                }
+            }
         }
     }
 
-    private fun isProcessAlive(pid: Int): Boolean =
-        RootShellManager.executeSingle("if [ -d /proc/$pid ]; then echo 1; else echo 0; fi").trim() == "1"
-
-    /**
-     * Surec /proc'tan kaybolana kadar en fazla [attempts] kez bekler ve olur olmaz erken doner.
-     * (Onceki surumdeki `repeat { return@repeat }` dongu basinda durmuyordu; kalan turlari bosa
-     * harcayip gereksiz root kabuk cagrilari uretiyordu.) Donus: true = hala calisiyor.
-     */
     private suspend fun waitForProcessExit(pid: Int, attempts: Int, delayMs: Long = 50L): Boolean {
         for (i in 0 until attempts) {
-            if (!isProcessAlive(pid)) return false
+            if (!RootShellManager.isProcessAlive(pid)) return false
             delay(delayMs)
         }
-        return isProcessAlive(pid)
+        return RootShellManager.isProcessAlive(pid)
     }
 
     private suspend fun stopActiveRecorderProcess(pid: Int, stopFile: File?) {
         if (stopFile != null) {
-            RootShellManager.execute("touch '${stopFile.absolutePath}'")
+            val quotedStop = RootShellManager.shellQuote(stopFile.absolutePath)
+            RootShellManager.execute("touch $quotedStop")
             if (pid > 0) {
                 waitForProcessExit(pid, attempts = 50)
             }
-            RootShellManager.execute("rm -f '${stopFile.absolutePath}'")
+            RootShellManager.execute("rm -f $quotedStop")
         }
 
         val stillAlive = if (pid > 0) {
-            isProcessAlive(pid)
+            RootShellManager.isProcessAlive(pid)
         } else {
             stopFile == null
         }
@@ -251,16 +368,13 @@ class ScreenRecordController {
     }
 
     /**
-     * Ekran kaydını zarifçe durdurur, MP4 moov atomunun kapanmasını bekler
-     * ve varsa çoklu segmentleri tek dosyada birleştirir.
+     * Ekran kaydini zarifce durdurur, MP4 moov atomunun kapanmasini bekler
+     * ve varsa coklu segmentleri tek dosyada birlestirir.
      */
     suspend fun stopRecording(): Unit = withContext(Dispatchers.IO) {
         shouldRecord = false
         stateMutex.withLock {
-            val stopFile = activeStopFile
-            val pid = activePid
-            activeStopFile = null
-            activePid = -1
+            val (pid, stopFile) = claimActiveProcess()
             try {
                 if (pid > 0 || stopFile != null) {
                     stopActiveRecorderProcess(pid, stopFile)
@@ -272,46 +386,71 @@ class ScreenRecordController {
                 }
 
                 val finalOutput = targetOutputFile
-                val validSegments = segmentFiles.toList().filter { seg ->
-                    RootShellManager.execute("chmod 666 '${seg.absolutePath}' 2>/dev/null")
+                val snapshotSegments = synchronized(segmentFiles) { segmentFiles.toList() }
+                val validSegments = snapshotSegments.filter { seg ->
+                    RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(seg.absolutePath)} 2>/dev/null")
                     seg.exists() && seg.length() > 1024L
                 }
 
-            if (finalOutput != null && validSegments.isNotEmpty()) {
-                if (validSegments.size == 1) {
-                    val single = validSegments.first()
-                    if (single.absolutePath != finalOutput.absolutePath) {
-                        RootShellManager.execute("mv -f '${single.absolutePath}' '${finalOutput.absolutePath}' && chmod 666 '${finalOutput.absolutePath}'")
-                        if (!finalOutput.exists() && single.exists()) {
-                            single.copyTo(finalOutput, overwrite = true)
-                            single.delete()
+                if (finalOutput != null && validSegments.isNotEmpty()) {
+                    val quotedOut = RootShellManager.shellQuote(finalOutput.absolutePath)
+                    if (validSegments.size == 1) {
+                        val single = validSegments.first()
+                        if (single.absolutePath != finalOutput.absolutePath) {
+                            val quotedSingle = RootShellManager.shellQuote(single.absolutePath)
+                            RootShellManager.execute("mv -f $quotedSingle $quotedOut && chmod 666 $quotedOut")
+                            if (!finalOutput.exists() && single.exists()) {
+                                runCatching {
+                                    single.copyTo(finalOutput, overwrite = true)
+                                    if (finalOutput.exists() && finalOutput.length() > 1024L) {
+                                        single.delete()
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        val merged = mergeMp4Segments(validSegments, finalOutput)
+                        if (!merged || !finalOutput.exists() || finalOutput.length() <= 1024L) {
+                            val largest = validSegments.maxByOrNull { it.length() }
+                            largest?.let {
+                                val quotedLargest = RootShellManager.shellQuote(it.absolutePath)
+                                RootShellManager.execute("cp -f $quotedLargest $quotedOut && chmod 666 $quotedOut")
+                                if (!finalOutput.exists() || finalOutput.length() <= 1024L) {
+                                    runCatching { it.copyTo(finalOutput, overwrite = true) }
+                                }
+                            }
+                        }
+                        // Yalnizca nihai cikti dogrulandiktan sonra kaynak segmentleri temizle.
+                        if (finalOutput.exists() && finalOutput.length() > 1024L) {
+                            validSegments.forEach { seg ->
+                                if (seg.absolutePath != finalOutput.absolutePath) {
+                                    if (!seg.delete() && seg.exists()) {
+                                        RootShellManager.execute("rm -f ${RootShellManager.shellQuote(seg.absolutePath)} 2>/dev/null")
+                                    }
+                                }
+                            }
                         }
                     }
-                } else {
-                    val merged = mergeMp4Segments(validSegments, finalOutput)
-                    if (!merged) {
-                        val largest = validSegments.maxByOrNull { it.length() }
-                        largest?.let {
-                            RootShellManager.execute("cp -f '${it.absolutePath}' '${finalOutput.absolutePath}' && chmod 666 '${finalOutput.absolutePath}'")
-                        }
-                    }
-                    validSegments.forEach { it.delete() }
                 }
-            }
 
-            // Kalan boş/geçici segmentleri temizle
-            segmentFiles.forEach { seg ->
-                if (seg.exists() && seg.absolutePath != finalOutput?.absolutePath) {
-                    seg.delete()
+                // Bos veya gecersiz gecici segmentleri temizle
+                snapshotSegments.forEach { seg ->
+                    if (seg.exists() && seg.absolutePath != finalOutput?.absolutePath && seg.length() <= 1024L) {
+                        if (!seg.delete() && seg.exists()) {
+                            RootShellManager.execute("rm -f ${RootShellManager.shellQuote(seg.absolutePath)} 2>/dev/null")
+                        }
+                    }
                 }
-            }
                 if (finalOutput != null && finalOutput.exists()) {
-                    RootShellManager.execute("chmod 666 '${finalOutput.absolutePath}' 2>/dev/null")
+                    RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(finalOutput.absolutePath)} 2>/dev/null")
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Screenrecord durdurma hatasi", e)
             } finally {
-                activePid = -1
+                synchronized(activeProcessLock) {
+                    activePid = -1
+                    activeStopFile = null
+                }
                 supervisorJob = null
                 segmentFiles.clear()
             }
@@ -326,9 +465,12 @@ class ScreenRecordController {
         try {
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             var videoTrackIndex = -1
+            var primaryWidth = -1
+            var primaryHeight = -1
+            var primaryMime: String? = null
             var timeOffsetUs = 0L
             val bufferInfo = MediaCodec.BufferInfo()
-            val sampleBuf = ByteBuffer.allocate(2 * 1024 * 1024)
+            var sampleBuf = ByteBuffer.allocate(2 * 1024 * 1024)
 
             for (segment in segments) {
                 val extractor = MediaExtractor()
@@ -339,11 +481,26 @@ class ScreenRecordController {
                         val fmt = extractor.getTrackFormat(i)
                         val mime = fmt.getString(MediaFormat.KEY_MIME) ?: ""
                         if (mime.startsWith("video/")) {
-                            segVideoTrack = i
+                            val segW = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else -1
+                            val segH = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else -1
                             if (!muxerStarted) {
+                                primaryWidth = segW
+                                primaryHeight = segH
+                                primaryMime = mime
                                 videoTrackIndex = muxer.addTrack(fmt)
                                 muxer.start()
                                 muxerStarted = true
+                                segVideoTrack = i
+                            } else if (mime == primaryMime && segW == primaryWidth && segH == primaryHeight) {
+                                segVideoTrack = i
+                            } else {
+                                Log.w(TAG, "Uyumsuz video segmenti atlandi: ${segment.name} ($mime ${segW}x${segH})")
+                            }
+                            if (segVideoTrack >= 0 && fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                                val reqSize = fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE)
+                                if (reqSize > sampleBuf.capacity() && reqSize <= 16 * 1024 * 1024) {
+                                    sampleBuf = ByteBuffer.allocate(reqSize)
+                                }
                             }
                             break
                         }
@@ -352,12 +509,16 @@ class ScreenRecordController {
 
                     extractor.selectTrack(segVideoTrack)
                     var lastSegPtsUs = 0L
+                    var firstSegPtsUs = -1L
                     while (true) {
+                        sampleBuf.clear()
                         val size = extractor.readSampleData(sampleBuf, 0)
                         if (size < 0) break
 
-                        val ptsUs = extractor.sampleTime.coerceAtLeast(0L)
-                        lastSegPtsUs = maxOf(lastSegPtsUs, ptsUs)
+                        val rawPtsUs = extractor.sampleTime.coerceAtLeast(0L)
+                        if (firstSegPtsUs < 0L) firstSegPtsUs = rawPtsUs
+                        val normalizedPtsUs = (rawPtsUs - firstSegPtsUs).coerceAtLeast(0L)
+                        lastSegPtsUs = maxOf(lastSegPtsUs, normalizedPtsUs)
 
                         val extractorFlags = extractor.sampleFlags
                         var codecFlags = 0
@@ -368,7 +529,7 @@ class ScreenRecordController {
                             codecFlags = codecFlags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
                         }
 
-                        bufferInfo.set(0, size, timeOffsetUs + ptsUs, codecFlags)
+                        bufferInfo.set(0, size, timeOffsetUs + normalizedPtsUs, codecFlags)
                         muxer.writeSampleData(videoTrackIndex, sampleBuf, bufferInfo)
                         writtenSamples++
                         extractor.advance()

@@ -79,4 +79,10 @@ class GalleryExporterWavTest {
             headerOnly.delete()
         }
     }
+
+    @Test
+    fun sanitizesUnsafeExportFileNames() {
+        assertEquals("LogSU_Emanet_1", GalleryExporter.sanitizeFileName("LogSU/Emanet:1"))
+        assertEquals("LogSU_Kayit", GalleryExporter.sanitizeFileName("   ///   "))
+    }
 }

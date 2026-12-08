@@ -19,6 +19,39 @@ import java.nio.ByteBuffer
 
 object GalleryExporter {
     private const val TAG = "GalleryExporter"
+    private const val EOS_DRAIN_TIMEOUT_MS = 8_000L
+    private val UNSAFE_FILE_CHARS = Regex("""[^A-Za-z0-9._-]""")
+
+    internal fun sanitizeFileName(raw: String, fallback: String = "LogSU_Kayit"): String {
+        val cleaned = raw.trim().replace(UNSAFE_FILE_CHARS, "_").trim('_')
+        return if (cleaned.isNotEmpty()) cleaned.take(80) else fallback
+    }
+
+    private fun skipFully(fis: FileInputStream, bytesToSkip: Long) {
+        var remaining = bytesToSkip
+        while (remaining > 0L) {
+            val skipped = fis.skip(remaining)
+            if (skipped <= 0L) {
+                if (fis.read() < 0) break
+                remaining--
+            } else {
+                remaining -= skipped
+            }
+        }
+    }
+
+    private fun ensureReadableFile(file: File, tempCopy: File): File {
+        if (file.canRead()) return file
+        if (RootShellManager.isRootAvailable()) {
+            val quotedSrc = RootShellManager.shellQuote(file.absolutePath)
+            val quotedDst = RootShellManager.shellQuote(tempCopy.absolutePath)
+            RootShellManager.execute("cp -f $quotedSrc $quotedDst && chmod 666 $quotedDst")
+            if (tempCopy.exists() && tempCopy.length() > 0L) {
+                return tempCopy
+            }
+        }
+        return file
+    }
 
     internal data class WavInfo(
         val sampleRate: Int,
@@ -67,11 +100,16 @@ object GalleryExporter {
             }
             val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return false
             return try {
-                resolver.openOutputStream(uri)?.use { out ->
+                val outStream = resolver.openOutputStream(uri)
+                if (outStream == null) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    return false
+                }
+                outStream.use { out ->
                     FileInputStream(tempMp4).use { input ->
                         input.copyTo(out)
                     }
-                } ?: return false
+                }
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
@@ -109,24 +147,25 @@ object GalleryExporter {
 
         val tempOut = File(context.cacheDir, "export_vid_${System.currentTimeMillis()}.mp4")
         val readableVideo = File(context.cacheDir, "src_vid_${System.currentTimeMillis()}.mp4")
+        val readableAudio = File(context.cacheDir, "src_aud_${System.currentTimeMillis()}.wav")
 
         try {
-            // Root sahipliğindeki dosyayı okunabilir geçici alana al
-            RootShellManager.execute("cp -f ${RootShellManager.shellQuote(videoFile.absolutePath)} ${RootShellManager.shellQuote(readableVideo.absolutePath)} && chmod 666 ${RootShellManager.shellQuote(readableVideo.absolutePath)}")
-            val sourceVideo = if (readableVideo.exists() && readableVideo.length() > 1024L) readableVideo else videoFile
+            val sourceVideo = ensureReadableFile(videoFile, readableVideo)
+            val sourceAudio = audioFile?.takeIf { it.exists() }?.let { ensureReadableFile(it, readableAudio) }
 
             var muxSuccess = false
-            val wavInfo = audioFile?.let { readWavInfo(it) }
-            if (audioFile != null && wavInfo != null && wavInfo.dataSize > 0L) {
+            val wavInfo = sourceAudio?.let { readWavInfo(it) }
+            if (sourceAudio != null && wavInfo != null && wavInfo.dataSize > 0L) {
                 try {
-                    muxSuccess = muxVideoAndAudio(sourceVideo, audioFile, wavInfo, tempOut)
+                    muxSuccess = muxVideoAndAudio(sourceVideo, sourceAudio, wavInfo, tempOut)
                 } catch (e: Exception) {
                     Log.w(TAG, "Video ve ses birlestirme basarisiz, yalnizca video aktarilacak: ${e.message}")
                 }
             }
 
             val fileToPublish = if (muxSuccess && tempOut.exists() && tempOut.length() > 1024L) tempOut else sourceVideo
-            val fileName = "${customName}_${System.currentTimeMillis()}.mp4"
+            val safeName = sanitizeFileName(customName, "LogSU_Emanet")
+            val fileName = "${safeName}_${System.currentTimeMillis()}.mp4"
             val saved = saveMp4ToGallery(context, fileToPublish, fileName)
 
             withContext(Dispatchers.Main) {
@@ -146,6 +185,7 @@ object GalleryExporter {
         } finally {
             tempOut.delete()
             readableVideo.delete()
+            readableAudio.delete()
         }
     }
 
@@ -159,17 +199,19 @@ object GalleryExporter {
         subtitle: String,
         onDone: (Boolean, String?) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val wavInfo = readWavInfo(audioFile)
-        if (wavInfo == null || wavInfo.dataSize <= 0L) {
-            withContext(Dispatchers.Main) {
-                Toast.makeText(context, "Ses dosyası bulunamadı veya boş!", Toast.LENGTH_SHORT).show()
-                onDone(false, null)
-            }
-            return@withContext
-        }
-
+        val readableAudio = File(context.cacheDir, "src_aud_exp_${System.currentTimeMillis()}.wav")
         val tempMp4 = File(context.cacheDir, "export_audio_${System.currentTimeMillis()}.mp4")
         try {
+            val sourceAudio = if (audioFile.exists()) ensureReadableFile(audioFile, readableAudio) else audioFile
+            val wavInfo = readWavInfo(sourceAudio)
+            if (wavInfo == null || wavInfo.dataSize <= 0L) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Ses dosyası bulunamadı veya boş!", Toast.LENGTH_SHORT).show()
+                    onDone(false, null)
+                }
+                return@withContext
+            }
+
             val bytesPerSec = wavInfo.sampleRate.toLong() * wavInfo.channels.toLong() * (wavInfo.bitsPerSample / 8L)
             val durationSec = if (bytesPerSec > 0L) {
                 ((wavInfo.dataSize + bytesPerSec - 1L) / bytesPerSec).coerceAtLeast(1L)
@@ -181,7 +223,7 @@ object GalleryExporter {
             val width = 768
             val height = 1280
             val posterBitmap = createEmblemPoster(width, height, title, subtitle)
-            val success = encodeAudioAndImageToMp4(audioFile, wavInfo, posterBitmap, tempMp4, durationSec, width, height)
+            val success = encodeAudioAndImageToMp4(sourceAudio, wavInfo, posterBitmap, tempMp4, durationSec, width, height)
             posterBitmap.recycle()
 
             val fileName = "LogSU_SesKaydi_${System.currentTimeMillis()}.mp4"
@@ -204,6 +246,7 @@ object GalleryExporter {
             }
         } finally {
             tempMp4.delete()
+            readableAudio.delete()
         }
     }
 
@@ -252,6 +295,8 @@ object GalleryExporter {
         var audioCodec: MediaCodec? = null
         var fis: FileInputStream? = null
 
+        var muxerStarted = false
+
         try {
             extractor = MediaExtractor()
             extractor.setDataSource(videoFile.absolutePath)
@@ -282,16 +327,17 @@ object GalleryExporter {
             audioCodec.start()
 
             var muxerAudioTrack = -1
-            var muxerStarted = false
             val pendingAudio = mutableListOf<PendingSample>()
 
             fis = FileInputStream(wavFile)
-            fis.skip(wavInfo.dataOffset)
+            skipFully(fis, wavInfo.dataOffset)
 
             val pcmBuffer = ByteArray(4096)
+            val frameAlign = (wavInfo.channels * (wavInfo.bitsPerSample / 8)).coerceAtLeast(2)
             val bytesPerSecond = wavInfo.sampleRate.toDouble() * wavInfo.channels * (wavInfo.bitsPerSample / 8.0).coerceAtLeast(1.0)
             var pcmEos = false
             var audioEos = false
+            var pcmEosSentAt = 0L
             var totalPcmBytes = 0L
             val audioBufferInfo = MediaCodec.BufferInfo()
 
@@ -300,15 +346,18 @@ object GalleryExporter {
                     val inIdx = audioCodec.dequeueInputBuffer(5000)
                     if (inIdx >= 0) {
                         val inputBuf = audioCodec.getInputBuffer(inIdx)
-                        val bytesRead = fis.read(pcmBuffer)
+                        val maxCap = (inputBuf?.capacity() ?: pcmBuffer.size).coerceAtMost(pcmBuffer.size)
+                        val alignedMax = ((maxCap / frameAlign) * frameAlign).coerceAtLeast(frameAlign)
+                        val bytesRead = fis.read(pcmBuffer, 0, alignedMax)
                         val ptsUs = (totalPcmBytes.toDouble() / bytesPerSecond * 1_000_000.0).toLong()
-                        if (bytesRead > 0) {
-                            inputBuf?.clear()
-                            inputBuf?.put(pcmBuffer, 0, bytesRead)
+                        if (bytesRead > 0 && inputBuf != null) {
+                            inputBuf.clear()
+                            inputBuf.put(pcmBuffer, 0, bytesRead)
                             audioCodec.queueInputBuffer(inIdx, 0, bytesRead, ptsUs, 0)
                             totalPcmBytes += bytesRead
                         } else {
                             pcmEos = true
+                            pcmEosSentAt = System.currentTimeMillis()
                             audioCodec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         }
                     }
@@ -348,6 +397,9 @@ object GalleryExporter {
                     if ((audioBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         audioEos = true
                     }
+                } else if (pcmEos && System.currentTimeMillis() - pcmEosSentAt > EOS_DRAIN_TIMEOUT_MS) {
+                    Log.w(TAG, "AAC kodlayici EOS zaman asimi, cikis zorlaniyor")
+                    audioEos = true
                 }
             }
 
@@ -362,6 +414,7 @@ object GalleryExporter {
             val vBufferInfo = MediaCodec.BufferInfo()
 
             while (true) {
+                videoBuf.clear()
                 val sampleSize = extractor.readSampleData(videoBuf, 0)
                 if (sampleSize < 0) break
 
@@ -388,7 +441,9 @@ object GalleryExporter {
             try { audioCodec?.stop() } catch (_: Exception) {}
             try { audioCodec?.release() } catch (_: Exception) {}
             try { extractor?.release() } catch (_: Exception) {}
-            try { muxer?.stop() } catch (_: Exception) {}
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Exception) {}
+            }
             try { muxer?.release() } catch (_: Exception) {}
         }
     }
@@ -406,6 +461,8 @@ object GalleryExporter {
         var videoCodec: MediaCodec? = null
         var audioCodec: MediaCodec? = null
         var fis: FileInputStream? = null
+
+        var muxerStarted = false
 
         try {
             muxer = MediaMuxer(outputMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
@@ -431,12 +488,11 @@ object GalleryExporter {
             audioCodec.configure(audioFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             audioCodec.start()
 
-            // Bitmap'ten Y, U, V düzlemlerini bir kez hesapla
+            // Bitmap'ten Y, U, V duzlemlerini bir kez hesapla
             val (yPlaneData, uPlaneData, vPlaneData) = bitmapToYuv420Planes(posterBitmap, width, height)
 
             var videoTrackIndex = -1
             var audioTrackIndex = -1
-            var muxerStarted = false
 
             val pendingVideo = mutableListOf<PendingSample>()
             val pendingAudio = mutableListOf<PendingSample>()
@@ -457,18 +513,21 @@ object GalleryExporter {
             }
 
             fis = FileInputStream(wavFile)
-            fis.skip(wavInfo.dataOffset)
+            skipFully(fis, wavInfo.dataOffset)
 
             val pcmBuffer = ByteArray(4096)
+            val frameAlign = (wavInfo.channels * (wavInfo.bitsPerSample / 8)).coerceAtLeast(2)
             val bytesPerSecond = wavInfo.sampleRate.toDouble() * wavInfo.channels * (wavInfo.bitsPerSample / 8.0).coerceAtLeast(1.0)
             var totalPcmBytes = 0L
             var pcmEos = false
             var audioEos = false
+            var pcmEosSentAt = 0L
 
             val totalVideoFrames = durationSec.coerceAtLeast(1L)
             var videoFramesSent = 0L
             var videoInputEos = false
             var videoEos = false
+            var videoEosSentAt = 0L
 
             val videoBufferInfo = MediaCodec.BufferInfo()
             val audioBufferInfo = MediaCodec.BufferInfo()
@@ -484,7 +543,6 @@ object GalleryExporter {
                                 val yStride = image.planes[0].rowStride
                                 fillYuvImage(image, yPlaneData, uPlaneData, vPlaneData, width, height)
                                 val ptsUs = videoFramesSent * 1_000_000L
-                                // planes[0].buffer yalnızca Y düzlemini kapsadığı için toplam YUV420 boyutu hesaplanır.
                                 val size = maxOf(yStride * height * 3 / 2, width * height * 3 / 2)
                                 videoCodec.queueInputBuffer(vInIdx, 0, size, ptsUs, 0)
                             } else {
@@ -499,6 +557,7 @@ object GalleryExporter {
                             videoFramesSent++
                         } else {
                             videoInputEos = true
+                            videoEosSentAt = System.currentTimeMillis()
                             videoCodec.queueInputBuffer(vInIdx, 0, 0, totalVideoFrames * 1_000_000L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         }
                     }
@@ -509,21 +568,24 @@ object GalleryExporter {
                     val aInIdx = audioCodec.dequeueInputBuffer(2000)
                     if (aInIdx >= 0) {
                         val inputBuf = audioCodec.getInputBuffer(aInIdx)
-                        val bytesRead = fis.read(pcmBuffer)
+                        val maxCap = (inputBuf?.capacity() ?: pcmBuffer.size).coerceAtMost(pcmBuffer.size)
+                        val alignedMax = ((maxCap / frameAlign) * frameAlign).coerceAtLeast(frameAlign)
+                        val bytesRead = fis.read(pcmBuffer, 0, alignedMax)
                         val ptsUs = (totalPcmBytes.toDouble() / bytesPerSecond * 1_000_000.0).toLong()
-                        if (bytesRead > 0) {
-                            inputBuf?.clear()
-                            inputBuf?.put(pcmBuffer, 0, bytesRead)
+                        if (bytesRead > 0 && inputBuf != null) {
+                            inputBuf.clear()
+                            inputBuf.put(pcmBuffer, 0, bytesRead)
                             audioCodec.queueInputBuffer(aInIdx, 0, bytesRead, ptsUs, 0)
                             totalPcmBytes += bytesRead
                         } else {
                             pcmEos = true
+                            pcmEosSentAt = System.currentTimeMillis()
                             audioCodec.queueInputBuffer(aInIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         }
                     }
                 }
 
-                // 3. Video çıktısını boşalt
+                // 3. Video ciktisini bosalt
                 if (!videoEos) {
                     val vOutIdx = videoCodec.dequeueOutputBuffer(videoBufferInfo, 2000)
                     if (vOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -554,10 +616,13 @@ object GalleryExporter {
                         if ((videoBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             videoEos = true
                         }
+                    } else if (videoInputEos && System.currentTimeMillis() - videoEosSentAt > EOS_DRAIN_TIMEOUT_MS) {
+                        Log.w(TAG, "AVC kodlayici EOS zaman asimi, cikis zorlaniyor")
+                        videoEos = true
                     }
                 }
 
-                // 4. Ses çıktısını boşalt
+                // 4. Ses ciktisini bosalt
                 if (!audioEos) {
                     val aOutIdx = audioCodec.dequeueOutputBuffer(audioBufferInfo, 2000)
                     if (aOutIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -588,6 +653,9 @@ object GalleryExporter {
                         if ((audioBufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             audioEos = true
                         }
+                    } else if (pcmEos && System.currentTimeMillis() - pcmEosSentAt > EOS_DRAIN_TIMEOUT_MS) {
+                        Log.w(TAG, "AAC kodlayici EOS zaman asimi, cikis zorlaniyor")
+                        audioEos = true
                     }
                 }
             }
@@ -602,7 +670,9 @@ object GalleryExporter {
             try { videoCodec?.release() } catch (_: Exception) {}
             try { audioCodec?.stop() } catch (_: Exception) {}
             try { audioCodec?.release() } catch (_: Exception) {}
-            try { muxer?.stop() } catch (_: Exception) {}
+            if (muxerStarted) {
+                try { muxer?.stop() } catch (_: Exception) {}
+            }
             try { muxer?.release() } catch (_: Exception) {}
         }
     }

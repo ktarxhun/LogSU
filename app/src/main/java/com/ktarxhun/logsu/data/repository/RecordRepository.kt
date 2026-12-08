@@ -146,6 +146,8 @@ class RecordRepository(
 
     suspend fun getGuestSessionById(id: Long): GuestSession? = guestSessionDao.getSessionById(id)
 
+    fun getGuestSessionByIdFlow(id: Long): Flow<GuestSession?> = guestSessionDao.getSessionByIdFlow(id)
+
     fun getEventsForSession(sessionId: Long): Flow<List<GuestEvent>> = guestEventDao.getEventsBySessionFlow(sessionId)
 
     suspend fun logGuestEvent(event: GuestEvent): Long = guestEventDao.insertEvent(event)

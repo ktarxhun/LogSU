@@ -34,15 +34,22 @@ class AudioCaptureController {
         private const val ROOT_STARTUP_ATTEMPTS = 90
         private const val ROOT_STARTUP_PROGRESS_LOG_MS = 2000L
         private const val ROOT_STARTUP_ERROR_POLL_MS = 1000L
+        private const val ROOT_STARTUP_ALIVE_POLL_MS = 400L
         private const val ROOT_STOP_WAIT_ATTEMPTS = 60
         private const val ROOT_STOP_TERM_WAIT_ATTEMPTS = 30
     }
 
+    private val controllerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val lifecycleLock = Any()
+    @Volatile
     private var audioRecord: AudioRecord? = null
     @Volatile
     private var internalAudioRecord: AudioRecord? = null
+    @Volatile
     private var recordingJob: Job? = null
+    @Volatile
     private var internalReadJob: Job? = null
+    @Volatile
     private var outputFile: File? = null
     @Volatile
     private var recordedChannels: Int = 2
@@ -57,29 +64,56 @@ class AudioCaptureController {
 
     @Volatile
     private var isRecording = false
+    @Volatile
+    private var stopRequested = false
 
     /** Servis onDestroy gibi kapanis yollarinda kaydin hala acik olup olmadigini bildirir. */
     fun isActiveRecording(): Boolean = isRecording
 
+    /** Baslatma surerken durdurma gelirse bekleme dongusunu hemen kirar. */
+    fun requestStop() {
+        stopRequested = true
+    }
+
     /**
-     * Ses kaydı başlatır.
-     * enableDualInternalMic = true: Stereo WAV (Sol=Mikrofon, Sağ=Karşı Taraf / Dahili Ses)
-     * enableDualInternalMic = false: Tek kanallı Mono WAV (Ortam Mikrofonu)
-     * useRootCapture = true: Cihaz rootluysa çağrı sesini root yardımcı süreciyle (VOICE_CALL) kaydeder.
-     * rootApkPath: Root yardımcı sürecinin CLASSPATH değeri için APK yolu.
+     * Ses kaydi baslatir.
+     * enableDualInternalMic = true: Stereo WAV (Sol=Mikrofon, Sag=Karsi Taraf)
+     * enableDualInternalMic = false: Tek kanalli Mono WAV (Mikrofon)
+     * useRootCapture = true: Root yetkisi varsa ses kaydini RootAudioRecorder sureciyle alir.
+     * rootCaptureMode: "gsm", "voip" veya "ambient".
      */
     @SuppressLint("MissingPermission")
     fun startRecording(
         targetWavFile: File,
         enableDualInternalMic: Boolean = true,
         useRootCapture: Boolean = false,
-        rootApkPath: String? = null
+        rootApkPath: String? = null,
+        rootCaptureMode: String = "gsm"
     ): Boolean {
-        if (isRecording) return true
-        outputFile = targetWavFile
-        rootRecording = false
-        rootRecorderPid = -1
-        rootStopFile = null
+        synchronized(lifecycleLock) {
+            if (isRecording) return true
+            stopRequested = false
+            outputFile = targetWavFile
+            rootRecording = false
+            rootRecorderPid = -1
+            rootStopFile = null
+            rootLogFile = null
+        }
+
+        if (useRootCapture && hasRootAccess()) {
+            val apkPath = rootApkPath ?: resolveApkPath()
+            if (!apkPath.isNullOrBlank() && startRootRecording(targetWavFile, apkPath, rootCaptureMode)) {
+                Log.i(TAG, "Ses kaydi root yardimcisiyla baslatildi (mode=$rootCaptureMode): ${targetWavFile.name}")
+                return true
+            }
+            if (stopRequested) {
+                Log.i(TAG, "Root ses kaydi baslatma sirasinda durduruldu")
+                return false
+            }
+            Log.w(TAG, "Root ses kaydedici baslatilamadi, standart AudioRecord yoluna donuluyor")
+        }
+
+        if (stopRequested) return false
 
         val monoBufSize = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AUDIO_FORMAT)
             .coerceAtLeast(4096) * 2
@@ -97,6 +131,11 @@ class AudioCaptureController {
                 return false
             }
 
+            if (stopRequested) {
+                runCatching { micOnly.release() }
+                return false
+            }
+
             try {
                 micOnly.startRecording()
             } catch (e: Exception) {
@@ -105,28 +144,24 @@ class AudioCaptureController {
                 return false
             }
 
-            audioRecord = micOnly
-            recordedChannels = 1
-            isRecording = true
-
-            recordingJob = CoroutineScope(Dispatchers.IO).launch {
-                writePcmToWav(micOnly, targetWavFile, monoBufSize)
+            synchronized(lifecycleLock) {
+                if (stopRequested) {
+                    runCatching { micOnly.stop() }
+                    runCatching { micOnly.release() }
+                    return false
+                }
+                audioRecord = micOnly
+                recordedChannels = 1
+                isRecording = true
+                recordingJob = controllerScope.launch {
+                    writePcmToWav(micOnly, targetWavFile, monoBufSize)
+                }
             }
             Log.i(TAG, "Mono ortam ses kaydi baslatildi: ${targetWavFile.name}")
             return true
         }
 
-        // Cagri kaydi icin root yolu: uygulama UID'si yerine app_process (UID 0) altinda calisir.
-        if (useRootCapture && hasRootAccess()) {
-            val apkPath = rootApkPath ?: resolveApkPath()
-            if (!apkPath.isNullOrBlank() && startRootRecording(targetWavFile, apkPath)) {
-                Log.i(TAG, "Cagri sesi root yetkisiyle kaydediliyor: ${targetWavFile.name}")
-                return true
-            }
-            Log.w(TAG, "Root ses kaydedici baslatilamadi, normal AudioRecord yoluna donuluyor")
-        }
-
-        // 1. Ortam / Kullanıcı Mikrofonu (Sol Kanal)
+        // 1. Kullanici Mikrofonu (Sol Kanal)
         val micRec = createMonoRecord(
             intArrayOf(
                 MediaRecorder.AudioSource.MIC,
@@ -136,11 +171,10 @@ class AudioCaptureController {
             monoBufSize
         )
 
-        // 2. Cihaz İçi / Karşı Taraf Sesi (Sağ Kanal)
+        // 2. Karsi Taraf Sesi (Sag Kanal) - REMOTE_SUBMIX hoparlor sesini kestigi icin kullanilmaz.
         val intRec = createMonoRecord(
             intArrayOf(
                 MediaRecorder.AudioSource.VOICE_CALL,
-                MediaRecorder.AudioSource.REMOTE_SUBMIX,
                 MediaRecorder.AudioSource.VOICE_DOWNLINK
             ),
             monoBufSize
@@ -172,18 +206,29 @@ class AudioCaptureController {
             val activeIntRec = startedIntRec
 
             if (activeIntRec != null) {
-                recordedChannels = 2
-                isRecording = true
+                synchronized(lifecycleLock) {
+                    if (stopRequested) {
+                        runCatching { micRec.stop() }
+                        runCatching { micRec.release() }
+                        runCatching { activeIntRec.stop() }
+                        runCatching { activeIntRec.release() }
+                        audioRecord = null
+                        internalAudioRecord = null
+                        return false
+                    }
+                    recordedChannels = 2
+                    isRecording = true
+                }
                 val internalQueue = ConcurrentLinkedQueue<ShortArray>()
                 val queuedChunks = AtomicInteger(0)
 
                 // Ikinci kaynak ayri is parcaciginda okunur; sessizlikte veya bloke oldugunda mikrofonu dondurmaz.
-                internalReadJob = CoroutineScope(Dispatchers.IO).launch {
+                internalReadJob = controllerScope.launch {
                     val tempBuf = ShortArray(monoBufSize / 2)
                     val readStartedAt = SystemClock.elapsedRealtime()
                     var emptyReadCount = 0
                     var warnedNotProducing = false
-                    while (isRecording) {
+                    while (isRecording && isActive) {
                         val read = try {
                             activeIntRec.read(tempBuf, 0, tempBuf.size)
                         } catch (_: Exception) {
@@ -220,16 +265,24 @@ class AudioCaptureController {
                     }
                 }
 
-                recordingJob = CoroutineScope(Dispatchers.IO).launch {
+                recordingJob = controllerScope.launch {
                     writeDualPcmToWav(micRec, targetWavFile, monoBufSize, internalQueue, queuedChunks)
                 }
                 Log.i(TAG, "Cift kanalli kayit baslatildi (Sol=Mic, Sag=Aktif)")
                 return true
             } else {
-                recordedChannels = 1
-                isRecording = true
-                recordingJob = CoroutineScope(Dispatchers.IO).launch {
-                    writePcmToWav(micRec, targetWavFile, monoBufSize)
+                synchronized(lifecycleLock) {
+                    if (stopRequested) {
+                        runCatching { micRec.stop() }
+                        runCatching { micRec.release() }
+                        audioRecord = null
+                        return false
+                    }
+                    recordedChannels = 1
+                    isRecording = true
+                    recordingJob = controllerScope.launch {
+                        writePcmToWav(micRec, targetWavFile, monoBufSize)
+                    }
                 }
                 Log.i(TAG, "Mono mikrofon kaydi baslatildi (Dahili ses baslatilamadi): ${targetWavFile.name}")
                 return true
@@ -273,12 +326,18 @@ class AudioCaptureController {
             return false
         }
 
-        audioRecord = fallbackRecord
-        recordedChannels = 2
-        isRecording = true
-
-        recordingJob = CoroutineScope(Dispatchers.IO).launch {
-            writePcmToWav(fallbackRecord, targetWavFile, stereoBufSize)
+        synchronized(lifecycleLock) {
+            if (stopRequested) {
+                runCatching { fallbackRecord.stop() }
+                runCatching { fallbackRecord.release() }
+                return false
+            }
+            audioRecord = fallbackRecord
+            recordedChannels = 2
+            isRecording = true
+            recordingJob = controllerScope.launch {
+                writePcmToWav(fallbackRecord, targetWavFile, stereoBufSize)
+            }
         }
         return true
     }
@@ -300,18 +359,32 @@ class AudioCaptureController {
     }
 
     suspend fun stopRecordingSuspend() = withContext(Dispatchers.IO) {
-        if (!isRecording) return@withContext
-        isRecording = false
+        stopRequested = true
+        val wasRecording: Boolean
+        val wasRoot: Boolean
+        val currentOutput: File?
+        val activeRecJob: Job?
+        val activeIntJob: Job?
+        synchronized(lifecycleLock) {
+            wasRecording = isRecording
+            wasRoot = rootRecording
+            currentOutput = outputFile
+            activeRecJob = recordingJob
+            activeIntJob = internalReadJob
+            isRecording = false
+        }
+        if (!wasRecording && rootRecorderPid <= 0) return@withContext
 
-        if (rootRecording) {
+        if (wasRoot || rootRecorderPid > 0) {
             stopRootRecording()
-            outputFile?.let { wavFile ->
+            currentOutput?.let { wavFile ->
                 if (wavFile.exists() && wavFile.length() > 44L) {
                     recordedChannels = 1
                     updateWavHeader(wavFile, 1)
                 }
             }
-            Log.i(TAG, "Root cagri ses kaydi tamamlandi: ${outputFile?.absolutePath}")
+            outputFile = null
+            Log.i(TAG, "Root ses kaydi tamamlandi: ${currentOutput?.absolutePath}")
             return@withContext
         }
 
@@ -322,13 +395,21 @@ class AudioCaptureController {
             internalAudioRecord?.stop()
         } catch (_: Exception) {}
 
-        withTimeoutOrNull(1500) {
-            recordingJob?.join()
+        val recJoined = withTimeoutOrNull(1500) {
+            activeRecJob?.join()
+            true
+        } ?: false
+        if (!recJoined) {
+            activeRecJob?.cancel()
+            withTimeoutOrNull(400) { activeRecJob?.join() }
         }
-        internalReadJob?.cancel()
+        activeIntJob?.cancel()
         withTimeoutOrNull(500) {
-            internalReadJob?.join()
+            activeIntJob?.join()
         }
+
+        recordingJob = null
+        internalReadJob = null
 
         try {
             audioRecord?.release()
@@ -347,14 +428,9 @@ class AudioCaptureController {
         }
 
         // Mono karari yazici tarafinda ilk saniyelerde verilir; burada tum dosya kopyalanmaz.
-        outputFile?.let { updateWavHeader(it, recordedChannels) }
-        Log.i(TAG, "Ses kaydi tamamlandi: ${outputFile?.absolutePath}")
-    }
-
-    fun stopRecording() {
-        runBlocking(Dispatchers.IO) {
-            stopRecordingSuspend()
-        }
+        currentOutput?.let { updateWavHeader(it, recordedChannels) }
+        outputFile = null
+        Log.i(TAG, "Ses kaydi tamamlandi: ${currentOutput?.absolutePath}")
     }
 
     private fun hasRootAccess(): Boolean {
@@ -381,10 +457,10 @@ class AudioCaptureController {
     }
 
     /**
-     * RootDisplayRecorder ile ayni app_process desenini kullanarak cagri sesini UID 0 altinda kaydeder.
+     * RootDisplayRecorder ile ayni app_process desenini kullanarak sesi UID 0 altinda kaydeder.
      * Basarili olursa isRecording true yapilir ve normal AudioRecord yolu atlanir.
      */
-    private fun startRootRecording(targetWavFile: File, apkPath: String): Boolean {
+    private fun startRootRecording(targetWavFile: File, apkPath: String, mode: String): Boolean {
         val parentDir = targetWavFile.parentFile ?: return false
         if (!parentDir.exists()) parentDir.mkdirs()
 
@@ -399,6 +475,7 @@ class AudioCaptureController {
             "${RootShellManager.shellQuote(targetWavFile.absolutePath)} " +
             "${RootShellManager.shellQuote(stopFile.absolutePath)} " +
             "${Process.myPid()} " +
+            "${RootShellManager.shellQuote(mode)} " +
             ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
 
         val pidStr = RootShellManager.executeSingle(cmd).trim()
@@ -415,26 +492,52 @@ class AudioCaptureController {
         val startupBeganAt = SystemClock.elapsedRealtime()
         var lastProgressLogAt = startupBeganAt
         var lastErrorPollAt = startupBeganAt
+        var lastAlivePollAt = startupBeganAt
 
         for (i in 0 until ROOT_STARTUP_ATTEMPTS) {
-            Thread.sleep(ROOT_STARTUP_WAIT_MS)
-            // 44 baytlik WAV basligi yalnizca AudioRecord basariyla acildiktan sonra yazilir;
-            // gercek veri beklenerek >44 sartinin gecmesi saglanir.
+            if (stopRequested) {
+                failureReason = "durdurma istendi"
+                break
+            }
+            try {
+                Thread.sleep(ROOT_STARTUP_WAIT_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                failureReason = "bekleme kesildi"
+                break
+            }
+            if (stopRequested) {
+                failureReason = "durdurma istendi"
+                break
+            }
+
+            // 44 baytlik WAV basligi yalnizca AudioRecord gercek PCM urettikten sonra yazilir.
             if (targetWavFile.exists() && targetWavFile.length() > 44L) {
                 started = true
                 break
             }
-            // Basarisizlik karari: surec gercekten oldu veya yardimci stderr'e gercek hata yazdi.
-            if (!File("/proc/$pid").exists()) {
-                failureReason = "yardimci surec sonlandi"
-                break
-            }
+
             val now = SystemClock.elapsedRealtime()
+            // Root surecleri hidepid=2/SELinux nedeniyle uygulama UID'sinden gorulemez; root kabugundan kontrol edilir.
+            if (now - lastAlivePollAt >= ROOT_STARTUP_ALIVE_POLL_MS) {
+                lastAlivePollAt = now
+                if (!RootShellManager.isProcessAlive(pid)) {
+                    // Surec hemen kapanmadan once veri yazmis olabilir, son kez kontrol et.
+                    if (targetWavFile.exists() && targetWavFile.length() > 44L) {
+                        started = true
+                    } else {
+                        failureReason = "yardimci surec sonlandi"
+                    }
+                    break
+                }
+            }
+
             if (now - lastErrorPollAt >= ROOT_STARTUP_ERROR_POLL_MS) {
                 lastErrorPollAt = now
                 lastError = readRootError(errFile)
-                if (lastError.isNotEmpty()) {
-                    failureReason = "stderr hatasi"
+                // ART/linker stderr'e zararsiz uyarilar yazabilir; yalnizca acik FATAL isaretinde erken iptal et.
+                if (lastError.contains(RootAudioRecorder.FATAL_PREFIX)) {
+                    failureReason = "fatal stderr hatasi"
                     break
                 }
             }
@@ -444,31 +547,40 @@ class AudioCaptureController {
             }
         }
 
-        if (!started) {
+        if (!started || stopRequested) {
             if (lastError.isEmpty()) lastError = readRootError(errFile)
-            // "Surec hayatta" kabulü yok: dosya gercek veri uretmiyorsa kok yolundan cikilir
-            // ve normal (uygulama UID) AudioRecord yedege donulur.
             Log.e(TAG, "Root ses kaydedici baslayamadi (PID=$pid, ${failureReason ?: "zaman asimi"}): $lastError")
-        }
-
-        if (!started) {
             runCatching { RootShellManager.execute("touch ${RootShellManager.shellQuote(stopFile.absolutePath)}") }
-            Thread.sleep(120)
-            runCatching { RootShellManager.execute("kill -15 $pid 2>/dev/null") }
-            Thread.sleep(300)
-            runCatching { RootShellManager.execute("kill -9 $pid 2>/dev/null") }
+            waitForHelperExit(pid, 10, 50L)
+            if (RootShellManager.isProcessAlive(pid)) {
+                runCatching { RootShellManager.execute("kill -15 $pid 2>/dev/null") }
+                waitForHelperExit(pid, 10, 50L)
+            }
+            if (RootShellManager.isProcessAlive(pid)) {
+                runCatching { RootShellManager.execute("kill -9 $pid 2>/dev/null") }
+            }
             cleanupRootArtifacts(stopFile, errFile, targetWavFile)
             return false
         }
 
-        rootRecorderPid = pid
-        rootStopFile = stopFile
-        rootLogFile = errFile
-        rootRecording = true
-        recordedChannels = 1
-        isRecording = true
+        synchronized(lifecycleLock) {
+            if (stopRequested) {
+                rootRecorderPid = pid
+                rootStopFile = stopFile
+                rootLogFile = errFile
+                rootRecording = true
+                stopRootRecording()
+                cleanupRootArtifacts(stopFile, errFile, targetWavFile)
+                return false
+            }
+            rootRecorderPid = pid
+            rootStopFile = stopFile
+            rootLogFile = errFile
+            rootRecording = true
+            recordedChannels = 1
+            isRecording = true
+        }
 
-        // Tanilama dosyasi basarida birikmesin: bos ise hemen silinir, dolu ise durdurmada silinir.
         if (errFile.length() == 0L) {
             runCatching { errFile.delete() }
         }
@@ -495,7 +607,6 @@ class AudioCaptureController {
         if (pid > 0) {
             var stillAlive = waitForHelperExit(pid, ROOT_STOP_WAIT_ATTEMPTS, 50L)
             if (stillAlive) {
-                // Son baslik yazimi ve dosya kapatma icin once yumusak sonlandirma denenir.
                 Log.w(TAG, "Root ses kaydedici stop dosyasini islemedi, SIGTERM gonderiliyor: PID=$pid")
                 runCatching { RootShellManager.execute("kill -15 $pid 2>/dev/null") }
                 stillAlive = waitForHelperExit(pid, ROOT_STOP_TERM_WAIT_ATTEMPTS, 50L)
@@ -519,7 +630,6 @@ class AudioCaptureController {
             }
         }
 
-        // Item 4: basarili kayit sonrasi tanilama logu birikmesin.
         if (logFile != null) {
             val removed = runCatching { logFile.delete() }.getOrDefault(false)
             if (!removed && logFile.exists()) {
@@ -530,10 +640,11 @@ class AudioCaptureController {
         }
     }
 
-    /** Yardimci surec kapanana kadar bekler; true donerse surec hala calisiyordur. */
+    /** Yardimci surec kapanana kadar root kabugundan bekler; true donerse surec hala calisiyordur. */
     private fun waitForHelperExit(pid: Int, attempts: Int, delayMs: Long): Boolean {
+        if (pid <= 0) return false
         for (i in 0 until attempts) {
-            if (!File("/proc/$pid").exists()) return false
+            if (!RootShellManager.isProcessAlive(pid)) return false
             try {
                 Thread.sleep(delayMs)
             } catch (_: InterruptedException) {
@@ -541,7 +652,7 @@ class AudioCaptureController {
                 break
             }
         }
-        return File("/proc/$pid").exists()
+        return RootShellManager.isProcessAlive(pid)
     }
 
     private fun readRootError(errFile: File): String {

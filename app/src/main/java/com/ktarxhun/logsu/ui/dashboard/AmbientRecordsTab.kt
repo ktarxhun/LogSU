@@ -246,11 +246,16 @@ fun AmbientRecordCard(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                IconButton(onClick = onExportToGallery, enabled = !isExporting) {
+                val hasAudioFile = !record.audioFilePath.isNullOrBlank()
+                IconButton(onClick = onExportToGallery, enabled = !isExporting && hasAudioFile) {
                     if (isExporting) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentPrimary)
                     } else {
-                        Icon(Icons.Default.Movie, contentDescription = "Videoya Çevir", tint = AccentPrimary)
+                        Icon(
+                            Icons.Default.Movie,
+                            contentDescription = "Videoya Çevir",
+                            tint = if (hasAudioFile) AccentPrimary else TextSecondary.copy(alpha = 0.4f)
+                        )
                     }
                 }
 

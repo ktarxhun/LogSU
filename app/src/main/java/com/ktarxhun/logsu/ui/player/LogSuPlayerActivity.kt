@@ -3,12 +3,15 @@ package com.ktarxhun.logsu.ui.player
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
+import androidx.exifinterface.media.ExifInterface
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -21,6 +24,8 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,8 +42,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -56,6 +65,7 @@ import com.ktarxhun.logsu.data.model.GuestEvent
 import com.ktarxhun.logsu.data.model.GuestEventType
 import com.ktarxhun.logsu.data.model.GuestSession
 import com.ktarxhun.logsu.data.model.TouchEvent
+import com.ktarxhun.logsu.root.RootShellManager
 import com.ktarxhun.logsu.ui.FormatUtils
 import com.ktarxhun.logsu.ui.LockScreen
 import com.ktarxhun.logsu.ui.auth.AppSessionLock
@@ -81,6 +91,7 @@ class LogSuPlayerActivity : FragmentActivity() {
     private var exoPlayer: ExoPlayer? = null
     private val channelProcessor = StereoChannelControlAudioProcessor()
     private var isPromptInFlight = false
+    private var loadedMediaKey: String? = null
 
     @OptIn(UnstableApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -102,6 +113,8 @@ class LogSuPlayerActivity : FragmentActivity() {
                         sessionId = guestSessionId,
                         onBack = { finish() },
                         getExoPlayer = { initExoPlayer() },
+                        getLoadedMediaKey = { loadedMediaKey },
+                        setLoadedMediaKey = { loadedMediaKey = it },
                         channelProcessor = channelProcessor
                     )
                 } else {
@@ -109,6 +122,8 @@ class LogSuPlayerActivity : FragmentActivity() {
                         recordId = recordId,
                         onBack = { finish() },
                         getExoPlayer = { initExoPlayer() },
+                        getLoadedMediaKey = { loadedMediaKey },
+                        setLoadedMediaKey = { loadedMediaKey = it },
                         channelProcessor = channelProcessor
                     )
                 }
@@ -157,9 +172,17 @@ class LogSuPlayerActivity : FragmentActivity() {
                         .build()
                 }
             }
-            ExoPlayer.Builder(this, renderersFactory).build().also {
-                exoPlayer = it
-            }
+            val audioAttributes = AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                .build()
+            ExoPlayer.Builder(this, renderersFactory)
+                .setAudioAttributes(audioAttributes, true)
+                .setHandleAudioBecomingNoisy(true)
+                .build()
+                .also {
+                    exoPlayer = it
+                }
         }
     }
 
@@ -189,14 +212,136 @@ private fun togglePlayWithAutoRestart(exoPlayer: ExoPlayer) {
     }
 }
 
+private data class PlaybackUiState(
+    val isPlaying: Boolean,
+    val positionMs: Long,
+    val durationMs: Long,
+    val errorMessage: String? = null,
+    val videoAspectRatio: Float = 1080f / 2400f
+)
+
+internal fun findActiveTouchesAt(
+    sortedEvents: List<TouchEvent>,
+    currentPlaybackMs: Long,
+    windowMs: Long = 120L
+): List<TouchEvent> {
+    if (sortedEvents.isEmpty()) return emptyList()
+    val minTs = currentPlaybackMs - windowMs
+    val maxTs = currentPlaybackMs + windowMs
+
+    // Ilk >= minTs olan konumu ikili arama ile bul (O(log N))
+    var low = 0
+    var high = sortedEvents.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (sortedEvents[mid].timestampMs < minTs) {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+
+    val result = ArrayList<TouchEvent>(4)
+    var idx = low
+    while (idx < sortedEvents.size) {
+        val ev = sortedEvents[idx]
+        if (ev.timestampMs > maxTs) break
+        if (ev.action == 0) {
+            result.add(ev)
+        }
+        idx++
+    }
+    return result
+}
+
+internal fun resolveNormalizedTouchPoint(touch: TouchEvent): Pair<Float, Float> {
+    // Yeni kayitlar 0.0..1.0 normalize, eski kayitlar 0..1079 / 0..2399 piksel formatindadir.
+    val isLegacyPixel = touch.x > 1.001f || touch.y > 1.001f
+    val nx = if (isLegacyPixel) touch.x / 1079f else touch.x
+    val ny = if (isLegacyPixel) touch.y / 2399f else touch.y
+    return nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
+}
+
+private fun ensureFileReadableForPlayback(file: File): Boolean {
+    if (!file.exists()) return false
+    if (file.canRead()) return true
+    if (RootShellManager.isRootAvailable()) {
+        RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(file.absolutePath)} 2>/dev/null")
+    }
+    return file.canRead()
+}
+
+private fun probeVideoDurationMs(videoFile: File): Long {
+    val mmr = MediaMetadataRetriever()
+    return try {
+        mmr.setDataSource(videoFile.absolutePath)
+        mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+    } catch (_: Exception) {
+        0L
+    } finally {
+        runCatching { mmr.release() }
+    }
+}
+
+private fun probeWavDurationMs(audioFile: File): Long {
+    val info = GalleryExporter.readWavInfo(audioFile) ?: return 0L
+    val bytesPerSec = info.sampleRate.toLong() * info.channels.toLong() * (info.bitsPerSample / 8L).coerceAtLeast(1L)
+    return if (bytesPerSec > 0L) (info.dataSize * 1000L) / bytesPerSec else 0L
+}
+
+private fun decodeScaledOrientedBitmap(file: File, maxDimPx: Int = 720): Bitmap? {
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+
+        var sampleSize = 1
+        while ((rawW / sampleSize) > maxDimPx * 2 || (rawH / sampleSize) > maxDimPx * 2) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+
+        val orientation = runCatching {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+        val rotationDegrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (rotationDegrees == 0f) return decoded
+
+        val matrix = Matrix().apply { postRotate(rotationDegrees) }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        if (rotated !== decoded) decoded.recycle()
+        rotated
+    }.getOrNull()
+}
+
 @Composable
-private fun rememberPlayerState(exoPlayer: ExoPlayer, pollIntervalMs: Long = 100L): State<Triple<Boolean, Long, Long>> {
+private fun rememberPlayerState(exoPlayer: ExoPlayer, pollIntervalMs: Long = 100L): State<PlaybackUiState> {
     val state = remember(exoPlayer) {
+        val initialVideoSize = exoPlayer.videoSize
+        val initialRatio = if (initialVideoSize.width > 0 && initialVideoSize.height > 0) {
+            (initialVideoSize.width.toFloat() / initialVideoSize.height.toFloat()).coerceIn(0.35f, 1.8f)
+        } else {
+            1080f / 2400f
+        }
         mutableStateOf(
-            Triple(
-                exoPlayer.isPlaying,
-                exoPlayer.currentPosition.coerceAtLeast(0L),
-                exoPlayer.duration.takeIf { it > 0L } ?: 0L
+            PlaybackUiState(
+                isPlaying = exoPlayer.isPlaying,
+                positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                durationMs = exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+                errorMessage = null,
+                videoAspectRatio = initialRatio
             )
         )
     }
@@ -204,19 +349,35 @@ private fun rememberPlayerState(exoPlayer: ExoPlayer, pollIntervalMs: Long = 100
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                state.value = Triple(
-                    isPlaying,
-                    exoPlayer.currentPosition.coerceAtLeast(0L),
-                    exoPlayer.duration.takeIf { it > 0L } ?: 0L
+                state.value = state.value.copy(
+                    isPlaying = isPlaying,
+                    positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    durationMs = exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+                    errorMessage = if (isPlaying) null else state.value.errorMessage
                 )
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
-                state.value = Triple(
-                    exoPlayer.isPlaying,
-                    exoPlayer.currentPosition.coerceAtLeast(0L),
-                    exoPlayer.duration.takeIf { it > 0L } ?: 0L
+                state.value = state.value.copy(
+                    isPlaying = exoPlayer.isPlaying,
+                    positionMs = exoPlayer.currentPosition.coerceAtLeast(0L),
+                    durationMs = exoPlayer.duration.takeIf { it > 0L } ?: 0L,
+                    errorMessage = if (playbackState == Player.STATE_READY) null else state.value.errorMessage
                 )
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                state.value = state.value.copy(
+                    isPlaying = false,
+                    errorMessage = "Medya oynatılamadı (${error.errorCodeName})"
+                )
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = (videoSize.width.toFloat() / videoSize.height.toFloat()).coerceIn(0.35f, 1.8f)
+                    state.value = state.value.copy(videoAspectRatio = ratio)
+                }
             }
         }
         exoPlayer.addListener(listener)
@@ -228,8 +389,9 @@ private fun rememberPlayerState(exoPlayer: ExoPlayer, pollIntervalMs: Long = 100
             val dur = exoPlayer.duration.takeIf { it > 0L } ?: 0L
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val playing = exoPlayer.isPlaying
-            if (state.value != Triple(playing, pos, dur)) {
-                state.value = Triple(playing, pos, dur)
+            val current = state.value
+            if (current.isPlaying != playing || current.positionMs != pos || current.durationMs != dur) {
+                state.value = current.copy(isPlaying = playing, positionMs = pos, durationMs = dur)
             }
             delay(if (playing) pollIntervalMs else 250L)
         }
@@ -244,6 +406,8 @@ fun CallAudioPlayerScreen(
     recordId: Long,
     onBack: () -> Unit,
     getExoPlayer: () -> ExoPlayer,
+    getLoadedMediaKey: () -> String?,
+    setLoadedMediaKey: (String?) -> Unit,
     channelProcessor: StereoChannelControlAudioProcessor
 ) {
     val context = LocalContext.current
@@ -251,33 +415,56 @@ fun CallAudioPlayerScreen(
     var isExporting by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var record by remember { mutableStateOf<CallRecord?>(null) }
+    var mediaMissingMessage by remember { mutableStateOf<String?>(null) }
 
-    var micEnabled by remember { mutableStateOf(true) }
-    var callerEnabled by remember { mutableStateOf(true) }
+    var micEnabled by remember { mutableStateOf(channelProcessor.leftEnabled) }
+    var callerEnabled by remember { mutableStateOf(channelProcessor.rightEnabled) }
     var audioChannels by remember { mutableIntStateOf(1) }
 
     val exoPlayer = remember { getExoPlayer() }
 
     LaunchedEffect(recordId) {
-        channelProcessor.leftEnabled = true
-        channelProcessor.rightEnabled = true
-        channelProcessor.boostEnabled = false
+        val mediaKey = "call:$recordId"
+        val isNewMedia = getLoadedMediaKey() != mediaKey
+        if (isNewMedia) {
+            channelProcessor.leftEnabled = true
+            channelProcessor.rightEnabled = true
+            channelProcessor.boostEnabled = false
+            micEnabled = true
+            callerEnabled = true
+        }
 
         val rec = withContext(Dispatchers.IO) {
             LogSuApp.instance.repository.getCallRecordById(recordId)
         }
         record = rec
-        rec?.audioFilePath?.let { audioPath ->
-            val file = File(audioPath)
-            if (file.exists()) {
-                val channels = withContext(Dispatchers.IO) {
-                    GalleryExporter.readWavInfo(file)?.channels ?: 1
-                }
-                audioChannels = channels
-                val mediaItem = MediaItem.fromUri(Uri.fromFile(file))
-                exoPlayer.setMediaItem(mediaItem)
-                exoPlayer.prepare()
+        val audioPath = rec?.audioFilePath
+        if (audioPath.isNullOrBlank()) {
+            mediaMissingMessage = "Ses dosyası yolu bulunamadı."
+            return@LaunchedEffect
+        }
+
+        val file = File(audioPath)
+        val readable = withContext(Dispatchers.IO) { ensureFileReadableForPlayback(file) }
+        if (!readable) {
+            mediaMissingMessage = if (file.exists()) {
+                "Ses dosyası okunamıyor (izin hatası)."
+            } else {
+                "Ses dosyası cihazda bulunamadı."
             }
+            return@LaunchedEffect
+        }
+
+        mediaMissingMessage = null
+        val channels = withContext(Dispatchers.IO) {
+            GalleryExporter.readWavInfo(file)?.channels ?: 1
+        }
+        audioChannels = channels
+        if (isNewMedia) {
+            val mediaItem = MediaItem.fromUri(Uri.fromFile(file))
+            exoPlayer.setMediaItem(mediaItem)
+            exoPlayer.prepare()
+            setLoadedMediaKey(mediaKey)
         }
     }
 
@@ -289,6 +476,7 @@ fun CallAudioPlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -311,15 +499,16 @@ fun CallAudioPlayerScreen(
                     )
                 }
 
-                // Aramalar sekmesindeki gibi kompakt küçük aksiyon butonları
-                if (record != null) {
+                // Aramalar sekmesindeki gibi kompakt kucuk aksiyon butonlari
+                val currentRecord = record
+                if (currentRecord != null) {
                     if (!isAmbient) {
-                        val locked = record!!.isLocked
+                        val locked = currentRecord.isLocked
                         IconButton(onClick = {
                             scope.launch {
                                 val nextLocked = !locked
-                                LogSuApp.instance.repository.setLockStatus(record!!.id, nextLocked)
-                                record = record!!.copy(isLocked = nextLocked)
+                                LogSuApp.instance.repository.setLockStatus(currentRecord.id, nextLocked)
+                                record = currentRecord.copy(isLocked = nextLocked)
                             }
                         }) {
                             Icon(
@@ -331,21 +520,22 @@ fun CallAudioPlayerScreen(
                     }
 
                     IconButton(
-                        enabled = !isExporting && record?.audioFilePath != null,
+                        enabled = !isExporting && !currentRecord.audioFilePath.isNullOrBlank(),
                         onClick = {
-                            record?.audioFilePath?.let { audioPath ->
-                                isExporting = true
-                                scope.launch {
-                                    val title = if (isAmbient) "Ses Kaydı #${record!!.id}" else (record!!.contactName ?: record!!.phoneNumber)
-                                    val subtitle = FormatUtils.formatShortDate(record!!.startTime)
+                            val audioPath = currentRecord.audioFilePath ?: return@IconButton
+                            isExporting = true
+                            scope.launch {
+                                try {
+                                    val title = if (isAmbient) "Ses Kaydı #${currentRecord.id}" else (currentRecord.contactName ?: currentRecord.phoneNumber)
+                                    val subtitle = FormatUtils.formatShortDate(currentRecord.startTime)
                                     GalleryExporter.exportAudioAsVideoToGallery(
                                         context = context,
                                         audioFile = File(audioPath),
                                         title = title,
                                         subtitle = subtitle
-                                    ) { _, _ ->
-                                        isExporting = false
-                                    }
+                                    ) { _, _ -> }
+                                } finally {
+                                    isExporting = false
                                 }
                             }
                         }
@@ -371,6 +561,22 @@ fun CallAudioPlayerScreen(
                 .verticalScroll(rememberScrollState())
                 .padding(16.dp)
         ) {
+            if (mediaMissingMessage != null) {
+                Card(
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = AccentRed.copy(alpha = 0.16f)),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp)
+                ) {
+                    Text(
+                        text = mediaMissingMessage!!,
+                        color = AccentRed,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+
             CallPlaybackCard(exoPlayer = exoPlayer)
 
             // Ses Kontrolleri: Aramalarda Mikrofon / Arayan seçimi; Ses Kaydında kanal seçimi yok
@@ -470,7 +676,20 @@ fun CallAudioPlayerScreen(
 @Composable
 private fun CallPlaybackCard(exoPlayer: ExoPlayer) {
     val playerState by rememberPlayerState(exoPlayer, pollIntervalMs = 100L)
-    val (isPlaying, currentPosMs, durationMs) = playerState
+    val isPlaying = playerState.isPlaying
+    val currentPosMs = playerState.positionMs
+    val durationMs = playerState.durationMs
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val sliderValue = if (isDragging) {
+        dragFraction
+    } else if (durationMs > 0L) {
+        (currentPosMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val shownPosMs = if (isDragging && durationMs > 0L) (dragFraction * durationMs).toLong() else currentPosMs
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -479,18 +698,34 @@ private fun CallPlaybackCard(exoPlayer: ExoPlayer) {
     ) {
         Column(modifier = Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = "${FormatUtils.formatDurationMillis(currentPosMs)} / ${FormatUtils.formatDurationMillis(durationMs)}",
+                text = "${FormatUtils.formatDurationMillis(shownPosMs)} / ${FormatUtils.formatDurationMillis(durationMs)}",
                 color = TextPrimary,
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Bold
             )
 
+            if (playerState.errorMessage != null) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = playerState.errorMessage!!,
+                    color = AccentRed,
+                    fontSize = 12.sp
+                )
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
 
             Slider(
-                value = if (durationMs > 0) (currentPosMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
+                value = sliderValue,
                 onValueChange = { frac ->
-                    exoPlayer.seekTo((frac * durationMs).toLong())
+                    isDragging = true
+                    dragFraction = frac.coerceIn(0f, 1f)
+                },
+                onValueChangeFinished = {
+                    if (durationMs > 0L) {
+                        exoPlayer.seekTo((dragFraction * durationMs).toLong())
+                    }
+                    isDragging = false
                 },
                 colors = SliderDefaults.colors(
                     thumbColor = AccentPrimary,
@@ -560,7 +795,7 @@ private fun ChannelToggleButton(
         modifier = modifier
     ) {
         Icon(
-            imageVector = if (selected) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+            imageVector = if (selected) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
             contentDescription = null,
             modifier = Modifier.size(16.dp)
         )
@@ -579,34 +814,47 @@ fun GuestSessionPlayerScreen(
     sessionId: Long,
     onBack: () -> Unit,
     getExoPlayer: () -> ExoPlayer,
+    getLoadedMediaKey: () -> String?,
+    setLoadedMediaKey: (String?) -> Unit,
     channelProcessor: StereoChannelControlAudioProcessor
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var session by remember { mutableStateOf<GuestSession?>(null) }
+    val session by LogSuApp.instance.repository.getGuestSessionByIdFlow(sessionId)
+        .collectAsState(initial = null)
     var touchEvents by remember { mutableStateOf<List<TouchEvent>>(emptyList()) }
     var isExporting by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val eventsList = remember { mutableStateListOf<GuestEvent>() }
 
-    var micEnabled by remember { mutableStateOf(true) }
-    var internalEnabled by remember { mutableStateOf(true) }
+    var micEnabled by remember { mutableStateOf(channelProcessor.leftEnabled) }
+    var internalEnabled by remember { mutableStateOf(channelProcessor.rightEnabled) }
     var audioChannels by remember { mutableIntStateOf(1) }
 
     val exoPlayer = remember { getExoPlayer() }
+    val videoPlayerState by rememberPlayerState(exoPlayer, pollIntervalMs = 250L)
 
-    LaunchedEffect(sessionId) {
-        channelProcessor.leftEnabled = true
-        channelProcessor.rightEnabled = true
-        channelProcessor.boostEnabled = false
+    val videoPath = session?.videoFilePath
+    val audioPath = session?.audioFilePath
+    val touchPath = session?.touchFilePath
 
-        val s = withContext(Dispatchers.IO) {
-            LogSuApp.instance.repository.getGuestSessionById(sessionId)
+    LaunchedEffect(sessionId, videoPath, audioPath) {
+        val mediaKey = "guest:$sessionId:${videoPath.orEmpty()}:${audioPath.orEmpty()}"
+        val isNewMedia = getLoadedMediaKey() != mediaKey
+        if (isNewMedia) {
+            channelProcessor.leftEnabled = true
+            channelProcessor.rightEnabled = true
+            channelProcessor.boostEnabled = false
+            micEnabled = true
+            internalEnabled = true
         }
-        session = s
 
-        val vFile = s?.videoFilePath?.let { File(it) }?.takeIf { it.exists() }
-        val aFile = s?.audioFilePath?.let { File(it) }?.takeIf { it.exists() }
+        val vFile = videoPath?.let { File(it) }?.takeIf {
+            withContext(Dispatchers.IO) { ensureFileReadableForPlayback(it) }
+        }
+        val aFile = audioPath?.let { File(it) }?.takeIf {
+            withContext(Dispatchers.IO) { ensureFileReadableForPlayback(it) }
+        }
 
         if (aFile != null) {
             val channels = withContext(Dispatchers.IO) {
@@ -615,37 +863,56 @@ fun GuestSessionPlayerScreen(
             audioChannels = channels
         }
 
-        if (vFile != null) {
-            val dataSourceFactory = DefaultDataSource.Factory(context)
-            val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(MediaItem.fromUri(Uri.fromFile(vFile)))
+        if (isNewMedia && (vFile != null || aFile != null)) {
+            if (vFile != null) {
+                val dataSourceFactory = DefaultDataSource.Factory(context)
+                val videoSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(vFile)))
 
-            if (aFile != null) {
-                val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
-                    .createMediaSource(MediaItem.fromUri(Uri.fromFile(aFile)))
-                exoPlayer.setMediaSource(MergingMediaSource(audioSource, videoSource))
-            } else {
-                exoPlayer.setMediaSource(videoSource)
-            }
-            exoPlayer.prepare()
-        } else if (aFile != null) {
-            exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(aFile)))
-            exoPlayer.prepare()
-        }
-
-        s?.touchFilePath?.let { tPath ->
-            val parsedTouches = withContext(Dispatchers.IO) {
-                val tFile = File(tPath)
-                if (!tFile.exists()) emptyList()
-                else buildList {
-                    tFile.forEachLine { line ->
-                        TouchEvent.fromLogLine(line)?.let { add(it) }
+                if (aFile != null) {
+                    val audioSource = ProgressiveMediaSource.Factory(dataSourceFactory)
+                        .createMediaSource(MediaItem.fromUri(Uri.fromFile(aFile)))
+                    val (videoDurMs, audioDurMs) = withContext(Dispatchers.IO) {
+                        probeVideoDurationMs(vFile) to probeWavDurationMs(aFile)
                     }
+                    // MergingMediaSource ilk kaynagin zaman cizelgesini esas alir; uzun olan basa konur.
+                    val merged = if (audioDurMs > videoDurMs) {
+                        MergingMediaSource(audioSource, videoSource)
+                    } else {
+                        MergingMediaSource(videoSource, audioSource)
+                    }
+                    exoPlayer.setMediaSource(merged)
+                } else {
+                    exoPlayer.setMediaSource(videoSource)
                 }
+                exoPlayer.prepare()
+            } else if (aFile != null) {
+                exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(aFile)))
+                exoPlayer.prepare()
             }
-            touchEvents = parsedTouches
+            setLoadedMediaKey(mediaKey)
         }
+    }
 
+    LaunchedEffect(sessionId, touchPath) {
+        touchEvents = if (touchPath.isNullOrBlank()) {
+            emptyList()
+        } else {
+            withContext(Dispatchers.IO) {
+                val tFile = File(touchPath)
+                if (!ensureFileReadableForPlayback(tFile)) emptyList()
+                else buildList {
+                    runCatching {
+                        tFile.forEachLine { line ->
+                            TouchEvent.fromLogLine(line)?.let { add(it) }
+                        }
+                    }
+                }.sortedBy { it.timestampMs }
+            }
+        }
+    }
+
+    LaunchedEffect(sessionId) {
         LogSuApp.instance.repository.getEventsForSession(sessionId).collectLatest { events ->
             eventsList.clear()
             eventsList.addAll(events)
@@ -658,6 +925,7 @@ fun GuestSessionPlayerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .statusBarsPadding()
                     .padding(horizontal = 8.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -752,7 +1020,7 @@ fun GuestSessionPlayerScreen(
                         colors = CardDefaults.cardColors(containerColor = ComposeColor.Black),
                         modifier = Modifier
                             .height(275.dp)
-                            .aspectRatio(1080f / 2400f)
+                            .aspectRatio(videoPlayerState.videoAspectRatio)
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             AndroidView(
@@ -760,7 +1028,7 @@ fun GuestSessionPlayerScreen(
                                     PlayerView(ctx).apply {
                                         player = exoPlayer
                                         useController = false
-                                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FILL
+                                        resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                                     }
                                 },
                                 update = { view ->
@@ -875,7 +1143,7 @@ fun GuestSessionPlayerScreen(
                             return@launch
                         }
                         exoPlayer.stop()
-                        LogSuApp.instance.repository.deleteGuestSession(target)
+                        LogSuApp.instance.repository.deleteGuestSession(fresh)
                         onBack()
                     } catch (e: Exception) {
                         Toast.makeText(context, "Dosyalar silinemedi, tekrar deneyin.", Toast.LENGTH_SHORT).show()
@@ -894,26 +1162,26 @@ private fun TouchOverlayCanvas(
     modifier: Modifier = Modifier
 ) {
     val playerState by rememberPlayerState(exoPlayer, pollIntervalMs = 45L)
-    val currentPlaybackMs = playerState.second
+    val currentPlaybackMs = playerState.positionMs
 
     Canvas(modifier = modifier) {
         if (touchEvents.isEmpty()) return@Canvas
-        for (touch in touchEvents) {
-            if (touch.action == 0 && Math.abs(touch.timestampMs - currentPlaybackMs) <= 120L) {
-                val cx = (touch.x / 1079f).coerceIn(0f, 1f) * size.width
-                val cy = (touch.y / 2399f).coerceIn(0f, 1f) * size.height
+        val activeTouches = findActiveTouchesAt(touchEvents, currentPlaybackMs, windowMs = 120L)
+        for (touch in activeTouches) {
+            val (nx, ny) = resolveNormalizedTouchPoint(touch)
+            val cx = nx * size.width
+            val cy = ny * size.height
 
-                drawCircle(
-                    color = AccentSecondary.copy(alpha = 0.5f),
-                    radius = 15.dp.toPx(),
-                    center = Offset(cx, cy)
-                )
-                drawCircle(
-                    color = AccentPrimary.copy(alpha = 0.95f),
-                    radius = 5.5.dp.toPx(),
-                    center = Offset(cx, cy)
-                )
-            }
+            drawCircle(
+                color = AccentSecondary.copy(alpha = 0.5f),
+                radius = 15.dp.toPx(),
+                center = Offset(cx, cy)
+            )
+            drawCircle(
+                color = AccentPrimary.copy(alpha = 0.95f),
+                radius = 5.5.dp.toPx(),
+                center = Offset(cx, cy)
+            )
         }
     }
 }
@@ -934,7 +1202,20 @@ private fun GuestSideControlsCard(
     onExport: () -> Unit
 ) {
     val playerState by rememberPlayerState(exoPlayer, pollIntervalMs = 100L)
-    val (isPlaying, currentPlaybackMs, durationMs) = playerState
+    val isPlaying = playerState.isPlaying
+    val currentPlaybackMs = playerState.positionMs
+    val durationMs = playerState.durationMs
+    var isDragging by remember { mutableStateOf(false) }
+    var dragFraction by remember { mutableFloatStateOf(0f) }
+
+    val sliderValue = if (isDragging) {
+        dragFraction
+    } else if (durationMs > 0L) {
+        (currentPlaybackMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val shownPosMs = if (isDragging && durationMs > 0L) (dragFraction * durationMs).toLong() else currentPlaybackMs
 
     Card(
         shape = RoundedCornerShape(14.dp),
@@ -960,16 +1241,33 @@ private fun GuestSideControlsCard(
                 }
 
                 Text(
-                    text = "${FormatUtils.formatDurationMillis(currentPlaybackMs)} / ${FormatUtils.formatDurationMillis(durationMs)}",
+                    text = "${FormatUtils.formatDurationMillis(shownPosMs)} / ${FormatUtils.formatDurationMillis(durationMs)}",
                     color = TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
             }
 
+            if (playerState.errorMessage != null) {
+                Text(
+                    text = playerState.errorMessage!!,
+                    color = AccentRed,
+                    fontSize = 11.sp
+                )
+            }
+
             Slider(
-                value = if (durationMs > 0) (currentPlaybackMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f,
-                onValueChange = { frac -> exoPlayer.seekTo((frac * durationMs).toLong()) },
+                value = sliderValue,
+                onValueChange = { frac ->
+                    isDragging = true
+                    dragFraction = frac.coerceIn(0f, 1f)
+                },
+                onValueChangeFinished = {
+                    if (durationMs > 0L) {
+                        exoPlayer.seekTo((dragFraction * durationMs).toLong())
+                    }
+                    isDragging = false
+                },
                 colors = SliderDefaults.colors(
                     thumbColor = AccentPrimary,
                     activeTrackColor = AccentPrimary,
@@ -1054,7 +1352,7 @@ private fun CompactTogglePill(
         modifier = modifier.height(34.dp)
     ) {
         Icon(
-            imageVector = if (selected) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+            imageVector = if (selected) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
             contentDescription = null,
             modifier = Modifier.size(13.dp)
         )
@@ -1084,10 +1382,7 @@ fun GuestEventItem(event: GuestEvent) {
         value = if (!path.isNullOrBlank()) {
             withContext(Dispatchers.IO) {
                 val f = File(path)
-                if (f.exists()) {
-                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-                    BitmapFactory.decodeFile(f.absolutePath, opts)
-                } else null
+                if (f.exists()) decodeScaledOrientedBitmap(f) else null
             }
         } else null
     }

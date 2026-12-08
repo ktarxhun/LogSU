@@ -21,6 +21,7 @@ fun SettingsDialog(
 ) {
     val scope = rememberCoroutineScope()
     var purgeStatus by remember { mutableStateOf<String?>(null) }
+    var isPurging by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -69,13 +70,17 @@ fun SettingsDialog(
                 }
 
                 Button(
+                    enabled = !isPurging,
                     onClick = {
+                        isPurging = true
                         scope.launch {
                             try {
                                 val count = LogSuApp.instance.repository.purgeOldRecords()
                                 purgeStatus = "$count adet süresi dolan arama temizlendi."
                             } catch (e: Exception) {
                                 purgeStatus = "Temizleme başarısız: ${e.message ?: "Bilinmeyen hata"}"
+                            } finally {
+                                isPurging = false
                             }
                         }
                     },
@@ -83,7 +88,11 @@ fun SettingsDialog(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(8.dp)
                 ) {
-                    Text("Eski Aramaları Şimdi Temizle", fontSize = 12.sp, color = TextPrimary)
+                    Text(
+                        if (isPurging) "Temizleniyor..." else "Eski Aramaları Şimdi Temizle",
+                        fontSize = 12.sp,
+                        color = TextPrimary
+                    )
                 }
 
                 purgeStatus?.let {

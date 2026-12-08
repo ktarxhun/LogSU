@@ -68,7 +68,10 @@ class SystemProtectionTileService : TileService() {
             if (!isLocked) {
                 launchGuardActivityCompat()
             } else {
-                GuestGuardService.startService(this, triggerTileRefresh = false)
+                val started = GuestGuardService.startService(this, triggerTileRefresh = false)
+                if (!started) {
+                    applyTileState(false)
+                }
             }
         } else {
             applyTileState(false)

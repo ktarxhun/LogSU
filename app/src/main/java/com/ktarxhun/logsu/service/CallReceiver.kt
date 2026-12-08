@@ -21,12 +21,13 @@ class CallReceiver : BroadcastReceiver() {
         private const val KEY_IS_INCOMING = "is_incoming"
         private const val KEY_SAVED_AT = "saved_at"
 
-        /** Bu suredden eski kalici durum artik guvenilmez sayilir (ornek: surec RINGING'de olmus). */
-        private const val STALE_STATE_MS = 120_000L
+        /** Calma durumu 2 dakikadan uzunsa artik gecersiz sayilir. */
+        private const val STALE_RINGING_MS = 120_000L
+        /** Aktif arama (OFFHOOK) cok uzun surebilir; yalnizca 4 saati asmissa bayat sayilir. */
+        private const val STALE_OFFHOOK_MS = 4L * 60L * 60L * 1000L
 
         private val stateLock = Any()
 
-        // Yayinlar tek bir is parcaciginda sirayla islenir; OFFHOOK/IDLE sirasi bozulmaz.
         private val serialExecutor = Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "CallReceiver-serial").apply { isDaemon = true }
         }
@@ -41,10 +42,6 @@ class CallReceiver : BroadcastReceiver() {
         @Volatile
         private var stateLoaded = false
 
-        /**
-         * Surec baslangicinda telefon bos ise ve kalici arama durumu yas sinirini asmisse temizler.
-         * Boylece onceki RINGING kalintisi yeni giden aramayi gelen sanmasina engel olur.
-         */
         fun resetStateIfStale(context: Context) {
             synchronized(stateLock) {
                 val tm = context.getSystemService(Context.TELEPHONY_SERVICE) as? TelephonyManager
@@ -55,14 +52,16 @@ class CallReceiver : BroadcastReceiver() {
                 if (!callIdle) return
 
                 val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                val savedState = prefs.getString(KEY_LAST_STATE, TelephonyManager.EXTRA_STATE_IDLE)
                 val savedAt = prefs.getLong(KEY_SAVED_AT, 0L)
-                if (savedAt > 0L && System.currentTimeMillis() - savedAt > STALE_STATE_MS) {
+                val maxAge = if (savedState == TelephonyManager.EXTRA_STATE_OFFHOOK) STALE_OFFHOOK_MS else STALE_RINGING_MS
+                if (savedAt > 0L && (System.currentTimeMillis() - savedAt > maxAge || savedState != TelephonyManager.EXTRA_STATE_IDLE)) {
                     prefs.edit().clear().apply()
                     lastState = TelephonyManager.EXTRA_STATE_IDLE
                     savedNumber = null
                     isIncoming = false
                     stateLoaded = false
-                    Log.i(TAG, "Surec baslangicinda eski arama durumu temizlendi")
+                    Log.i(TAG, "Surec baslangicinda eski arama durumu temizlendi (onceki=$savedState)")
                 }
             }
         }
@@ -74,12 +73,11 @@ class CallReceiver : BroadcastReceiver() {
         val stateStr = intent.getStringExtra(TelephonyManager.EXTRA_STATE) ?: return
         val incomingNumber = intent.getStringExtra(TelephonyManager.EXTRA_INCOMING_NUMBER)
 
-        // Prefs okuma/yazma ve arama isleme ana thread'de kalmaz; goAsync ile alinan arka plan
-        // suresi icinde tek is parcaciginda sirayla yurutulur.
+        val appCtx = context.applicationContext
         val pendingResult = goAsync()
         receiverScope.launch {
             try {
-                processPhoneState(context, stateStr, incomingNumber)
+                processPhoneState(appCtx, stateStr, incomingNumber)
             } catch (e: Exception) {
                 Log.e(TAG, "CallReceiver isleme hatasi", e)
             } finally {
@@ -89,12 +87,15 @@ class CallReceiver : BroadcastReceiver() {
     }
 
     private fun processPhoneState(context: Context, stateStr: String, incomingNumber: String?) {
-        var shouldProcess = false
+        var shouldStart = false
+        var shouldStop = false
+        var isNumberUpdateOnly = false
         var callTypeForAction = CallType.INCOMING_GSM
         var numberForAction = "Bilinmeyen"
 
         synchronized(stateLock) {
             restoreStateIfNeeded(context)
+            val previousState = lastState
 
             if (!incomingNumber.isNullOrBlank()) {
                 savedNumber = incomingNumber
@@ -102,21 +103,27 @@ class CallReceiver : BroadcastReceiver() {
 
             if (stateStr == lastState) {
                 if (stateStr == TelephonyManager.EXTRA_STATE_OFFHOOK && !incomingNumber.isNullOrBlank()) {
-                    shouldProcess = true
+                    isNumberUpdateOnly = true
                     callTypeForAction = if (isIncoming) CallType.INCOMING_GSM else CallType.OUTGOING_GSM
                     numberForAction = incomingNumber
+                } else if (stateStr == TelephonyManager.EXTRA_STATE_IDLE && CallMonitorService.isCallRecordingActive) {
+                    shouldStop = true
                 }
             } else {
-                shouldProcess = true
                 when (stateStr) {
                     TelephonyManager.EXTRA_STATE_RINGING -> {
                         isIncoming = true
                     }
                     TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+                        shouldStart = true
                         callTypeForAction = if (isIncoming) CallType.INCOMING_GSM else CallType.OUTGOING_GSM
                         numberForAction = savedNumber ?: "Bilinmeyen"
                     }
                     TelephonyManager.EXTRA_STATE_IDLE -> {
+                        // Yalnizca cevaplanmis (OFFHOOK) arama bittiginde veya kayit aktifse durdur;
+                        // cevapsiz/reddedilen (RINGING -> IDLE) aramada servis/root kabugu gereksiz tetiklenmez.
+                        shouldStop = previousState == TelephonyManager.EXTRA_STATE_OFFHOOK ||
+                            CallMonitorService.isCallRecordingActive
                         isIncoming = false
                         savedNumber = null
                     }
@@ -127,34 +134,35 @@ class CallReceiver : BroadcastReceiver() {
             persistState(context)
         }
 
-        if (!shouldProcess) return
-
-        when (stateStr) {
-            TelephonyManager.EXTRA_STATE_RINGING -> {
-                Log.d(TAG, "Telefon caliyor: $savedNumber")
+        when {
+            isNumberUpdateOnly -> {
+                if (!CallMonitorService.updateActiveCallNumber(numberForAction)) {
+                    Log.i(TAG, "OFFHOOK numara guncellemesi servis uzerinden iletiliyor: $numberForAction")
+                    CallMonitorService.startCall(context, numberForAction, callTypeForAction)
+                }
             }
-            TelephonyManager.EXTRA_STATE_OFFHOOK -> {
+            shouldStart -> {
                 Log.i(TAG, "Arama basladi (OFFHOOK): $numberForAction, Tur: $callTypeForAction")
                 CallMonitorService.startCall(context, numberForAction, callTypeForAction)
             }
-            TelephonyManager.EXTRA_STATE_IDLE -> {
+            shouldStop -> {
                 Log.i(TAG, "Arama sonlandi (IDLE)")
                 CallMonitorService.stopCall(context)
+            }
+            stateStr == TelephonyManager.EXTRA_STATE_RINGING -> {
+                Log.d(TAG, "Telefon caliyor: $savedNumber")
             }
         }
     }
 
-    /**
-     * RINGING bilgisi surece bagli statik alanlarda tutuldugu icin, cagri calarken
-     * surec olurse gelen arama bilgisi kayboluyordu. Durum SharedPreferences'a yazilir.
-     */
     private fun restoreStateIfNeeded(context: Context) {
         if (stateLoaded) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedState = prefs.getString(KEY_LAST_STATE, TelephonyManager.EXTRA_STATE_IDLE)
+            ?: TelephonyManager.EXTRA_STATE_IDLE
         val savedAt = prefs.getLong(KEY_SAVED_AT, 0L)
-        if (savedAt > 0L && System.currentTimeMillis() - savedAt > STALE_STATE_MS) {
-            // Surec RINGING/OFFHOOK ile olmus olabilir; eski kayit yeni gelen aramayi
-            // yanlis tur ve yanlis numara ile yazdirtmasin.
+        val maxAge = if (savedState == TelephonyManager.EXTRA_STATE_OFFHOOK) STALE_OFFHOOK_MS else STALE_RINGING_MS
+        if (savedAt > 0L && System.currentTimeMillis() - savedAt > maxAge && !CallMonitorService.isCallRecordingActive) {
             prefs.edit().clear().apply()
             lastState = TelephonyManager.EXTRA_STATE_IDLE
             savedNumber = null
@@ -163,8 +171,7 @@ class CallReceiver : BroadcastReceiver() {
             Log.i(TAG, "Eski arama durumu temizlendi (yas siniri asildi)")
             return
         }
-        lastState = prefs.getString(KEY_LAST_STATE, TelephonyManager.EXTRA_STATE_IDLE)
-            ?: TelephonyManager.EXTRA_STATE_IDLE
+        lastState = savedState
         savedNumber = prefs.getString(KEY_SAVED_NUMBER, null)
         isIncoming = prefs.getBoolean(KEY_IS_INCOMING, false)
         stateLoaded = true

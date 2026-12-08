@@ -12,6 +12,9 @@ interface GuestSessionDao {
     @Query("SELECT * FROM guest_sessions WHERE id = :id")
     suspend fun getSessionById(id: Long): GuestSession?
 
+    @Query("SELECT * FROM guest_sessions WHERE id = :id")
+    fun getSessionByIdFlow(id: Long): Flow<GuestSession?>
+
     @Query("SELECT * FROM guest_sessions WHERE isActive = 1 ORDER BY startTime DESC LIMIT 1")
     suspend fun getActiveSession(): GuestSession?
 

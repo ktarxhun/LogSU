@@ -44,9 +44,10 @@ com.ktarxhun.logsu
 │   └── repository          # RecordRepository veri deposu
 ├── root
 │   ├── RootShellManager    # libsu tabanlı root erişim yöneticisi
-│   ├── AudioCaptureController # Çift kanallı çağrı ve mono ortam ses kaydedici
+│   ├── AudioCaptureController # Çağrı ve ortam ses kayıt kontrolcüsü
+│   ├── RootAudioRecorder   # app_process (UID 0) tabanlı çağrı ve ortam ses kaydedici
 │   ├── ScreenRecordController # Arka plan ekran kayıt kontrolcüsü
-│   ├── RootDisplayRecorder # app_process tabanlı 1080x2400 30fps MediaCodec ekran kaydedici
+│   ├── RootDisplayRecorder # app_process tabanlı MediaCodec ekran kaydedici
 │   └── TouchCaptureController # /dev/input/event* dokunma izleme servisi
 ├── service
 │   ├── CallMonitorService  # Arama ve ortam ses kaydı ön plan servisi
@@ -54,7 +55,6 @@ com.ktarxhun.logsu
 │   ├── GuestGuardService   # Emanet modu orkestratörü
 │   ├── GuardTileLaunchActivity # Hızlı ayarlar trambolin aktivitesi
 │   ├── SystemProtectionTileService # Quick Settings bildirim butonu
-│   ├── VoipAccessibilityService # WhatsApp arama erişilebilirlik servisi
 │   ├── BootReceiver        # Cihaz açılış tetikleyicisi
 │   └── RetentionWorker     # Otomatik temizlik WorkManager işçisi
 ├── stt

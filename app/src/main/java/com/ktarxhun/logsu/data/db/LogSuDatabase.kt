@@ -48,7 +48,8 @@ abstract class LogSuDatabase : RoomDatabase() {
                 .addCallback(object : RoomDatabase.Callback() {
                     override fun onOpen(db: SupportSQLiteDatabase) {
                         super.onOpen(db)
-                        db.execSQL("PRAGMA foreign_keys = ON")
+                        runCatching { db.setForeignKeyConstraintsEnabled(true) }
+                            .onFailure { db.execSQL("PRAGMA foreign_keys = ON") }
                     }
                 })
                 .build()

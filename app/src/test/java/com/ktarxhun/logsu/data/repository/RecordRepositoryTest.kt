@@ -103,4 +103,61 @@ class RecordRepositoryTest {
         }
         assertTrue(deleted.isEmpty())
     }
+
+    @Test fun deletesGuestSessionMediaAndEventPhotosBeforeRow() = runBlocking {
+        val videoFile = File.createTempFile("logsu-guest-vid", ".mp4")
+        val audioFile = File.createTempFile("logsu-guest-aud", ".wav")
+        val touchFile = File.createTempFile("logsu-guest-tch", ".touch")
+        val photoFile = File.createTempFile("logsu-guest-img", ".jpg")
+        val deletedSessions = mutableListOf<Long>()
+        val repo = RecordRepository(
+            dao<CallRecordDao> { name, _ ->
+                if (name == "getAllRecordsFlow") emptyFlow<List<CallRecord>>() else error(name)
+            },
+            dao<GuestSessionDao> { name, args ->
+                when (name) {
+                    "getAllSessionsFlow" -> emptyFlow<List<GuestSession>>()
+                    "deleteSession" -> {
+                        deletedSessions.add((args[0] as GuestSession).id)
+                        Unit
+                    }
+                    else -> error(name)
+                }
+            },
+            dao<GuestEventDao> { name, _ ->
+                if (name == "getEventsBySession") {
+                    listOf(
+                        GuestEvent(
+                            id = 1L,
+                            sessionId = 42L,
+                            eventType = GuestEventType.PHOTO_CAPTURED,
+                            mediaPath = photoFile.absolutePath
+                        )
+                    )
+                } else error(name)
+            }
+        )
+        try {
+            val session = GuestSession(
+                id = 42L,
+                startTime = 1000L,
+                endTime = 2000L,
+                videoFilePath = videoFile.absolutePath,
+                audioFilePath = audioFile.absolutePath,
+                touchFilePath = touchFile.absolutePath,
+                isActive = false
+            )
+            repo.deleteGuestSession(session)
+            assertFalse(videoFile.exists())
+            assertFalse(audioFile.exists())
+            assertFalse(touchFile.exists())
+            assertFalse(photoFile.exists())
+            assertEquals(listOf(42L), deletedSessions)
+        } finally {
+            videoFile.delete()
+            audioFile.delete()
+            touchFile.delete()
+            photoFile.delete()
+        }
+    }
 }

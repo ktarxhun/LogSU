@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Process
+import android.os.SystemClock
 import android.system.Os
 import java.io.File
 import java.io.FileOutputStream
@@ -18,31 +19,31 @@ private const val READ_BUFFER_SAMPLES = 2048
 private const val EMPTY_READ_SLEEP_MS = 20L
 private const val STOP_POLL_MS = 250L
 private const val WORLD_READ_WRITE = 438 // 0666
+private const val GSM_PRIMARY_PROBE_MS = 2500L
+private const val FALLBACK_PROBE_MS = 1200L
+private const val MAX_CONSECUTIVE_READ_ERRORS = 15
 
 /** Stop dosyasi gorulunce ya da SIGTERM alininca dongunun kirilmasi icin ortak bayrak. */
 private val stopRequested = AtomicBoolean(false)
 
 /**
- * Root (app_process) altinda calisan, Context gerektirmeyen cagri sesi kaydedici.
+ * Root (app_process) altinda calisan, Context gerektirmeyen cagri ve ortam sesi kaydedici.
  * Uygulama UID'si yerine UID 0 ile AudioRecord actigi icin Android 14/15 arka plan
  * mikrofon kisitlarindan (App op 27, setSilenced) ve CAPTURE_AUDIO_OUTPUT izin
- * sinirindan bagimsiz olarak VOICE_CALL / VOICE_DOWNLINK / VOICE_UPLINK kaynaklarini
- * kullanabilir. PCM verisi 44 baytlik WAV basliginin arkasina mono olarak yazilir.
+ * sinirindan bagimsiz olarak VOICE_CALL / VOICE_COMMUNICATION / MIC kaynaklarini
+ * kullanabilir. Bir kaynak gercek veri uretmezse (ornek: VoIP sirasinda VOICE_CALL)
+ * UID 0 icinde siradaki kaynaga otomatik gecer.
  *
- * Kullanim: RootAudioRecorder <outputWav> <stopFile> <parentPid>
+ * Kullanim: RootAudioRecorder <outputWav> <stopFile> <parentPid> [mode: gsm|voip|ambient] [tag]
  * Cikis kodlari: 0 basarili, 1 kayit hatasi, 2 arguman hatasi, 3 ses kaynagi yok.
- *
- * Okuma READ_NON_BLOCKING ile yapilir; boylece read bloklansa bile stop dosyasi
- * her turda kontrol edilir. Ek olarak bir watchdog thread stop dosyasini izler ve
- * gerektiginde AudioRecord.stop() cagirarak bloklayan okumayi serbest birakir.
- * stderr yalnizca gercek hatalar icin kullanilir (uygulama tarafi basarisizlik
- * kararini buna gore verir), bilgilendirici satirlar stdout'a yazilir.
  */
 object RootAudioRecorder {
+    const val FATAL_PREFIX = "FATAL:"
+
     @JvmStatic
     fun main(args: Array<String>) {
         if (args.size < 3) {
-            System.err.println("Kullanim: RootAudioRecorder <outputWav> <stopFile> <parentPid>")
+            System.err.println("$FATAL_PREFIX Kullanim: RootAudioRecorder <outputWav> <stopFile> <parentPid> [mode] [tag]")
             exitProcess(2)
         }
 
@@ -54,6 +55,7 @@ object RootAudioRecorder {
         val outputFile = File(args[0])
         val stopFile = File(args[1])
         val parentPid = args[2].toIntOrNull() ?: -1
+        val mode = args.getOrNull(3)?.lowercase() ?: "gsm"
 
         val finalizer = Finalizer(outputFile, stopFile)
         val shutdownHook = Thread({ finalizer.finalizeRecording() }, "RootAudioRecorderShutdown")
@@ -75,72 +77,85 @@ object RootAudioRecorder {
             )
             val bufferSizeBytes = if (minBuffer > 0) minBuffer.coerceAtLeast(4096) * 2 else 16384
 
-            val source = createRecord(bufferSizeBytes)
-            if (source == null) {
-                System.err.println("Hicbir ses kaynagi acilamadi (VOICE_CALL/UPLINK/DOWNLINK/MIC)")
-                exitProcess(3)
-            }
-            finalizer.record = source
-
-            source.startRecording()
-            if (source.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                throw IllegalStateException("AudioRecord kayit durumuna gecemedi")
-            }
-
-            val out = FileOutputStream(outputFile)
-            finalizer.fos = out
-            out.write(ByteArray(44))
-
-            watchdog = startStopWatchdog(source, stopFile, parentPid)
-
+            val candidateSources = sourcesForMode(mode)
             val sampleBuffer = ShortArray(READ_BUFFER_SAMPLES)
             val byteBuffer = ByteArray(READ_BUFFER_SAMPLES * 2)
-            var loggedWaiting = false
 
-            while (!stopRequested.get()) {
-                if (stopFile.exists()) break
-                if (parentPid > 0 && !File("/proc/$parentPid").exists()) {
-                    System.out.println("Ust surec kapandi, kayit sonlandiriliyor")
-                    break
+            val opened = openProducingRecord(candidateSources, bufferSizeBytes, sampleBuffer, stopFile, parentPid)
+            if (opened == null) {
+                if (!stopRequested.get() && !stopFile.exists()) {
+                    System.err.println("$FATAL_PREFIX Hicbir ses kaynagi veri uretemedi (mode=$mode)")
+                    exitCode = 3
+                }
+            } else {
+                val (source, initialSamples, initialCount) = opened
+                finalizer.record = source
+
+                val out = FileOutputStream(outputFile)
+                finalizer.fos = out
+                out.write(ByteArray(44))
+                try {
+                    Os.chmod(outputFile.absolutePath, WORLD_READ_WRITE)
+                } catch (_: Throwable) {
                 }
 
-                val read = try {
-                    source.read(sampleBuffer, 0, sampleBuffer.size, AudioRecord.READ_NON_BLOCKING)
-                } catch (t: Throwable) {
-                    if (stopRequested.get()) break
-                    -1
+                // Ilk dogrulanmis PCM blogunu hemen diske yaz ve flush et; uygulama sureci >44 bayti aninda gorur.
+                if (initialCount > 0) {
+                    writeSamples(out, initialSamples, initialCount, byteBuffer)
+                    out.flush()
                 }
 
-                if (read > 0) {
-                    loggedWaiting = false
-                    for (i in 0 until read) {
-                        val sample = sampleBuffer[i].toInt()
-                        byteBuffer[i * 2] = (sample and 0xFF).toByte()
-                        byteBuffer[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
+                watchdog = startStopWatchdog(source, stopFile, parentPid)
+
+                var loggedWaiting = false
+                var consecutiveErrors = 0
+
+                while (!stopRequested.get()) {
+                    if (stopFile.exists()) break
+                    if (parentPid > 0 && !File("/proc/$parentPid").exists()) {
+                        System.out.println("Ust surec kapandi, kayit sonlandiriliyor")
+                        break
                     }
-                    out.write(byteBuffer, 0, read * 2)
-                } else if (read < 0) {
-                    if (stopRequested.get()) break
-                    System.err.println("Ses okuma hatasi (read=$read)")
-                    break
-                } else {
-                    if (!loggedWaiting) {
-                        loggedWaiting = true
-                        System.out.println("Ses kaynagi veri uretmiyor (read=$read), bekleniyor")
-                    }
-                    Thread.sleep(EMPTY_READ_SLEEP_MS)
-                }
-            }
 
-            try {
-                out.flush()
-            } catch (_: Throwable) {
-            }
-            try {
-                out.fd.sync()
-            } catch (_: Throwable) {
+                    val read = try {
+                        source.read(sampleBuffer, 0, sampleBuffer.size, AudioRecord.READ_NON_BLOCKING)
+                    } catch (t: Throwable) {
+                        if (stopRequested.get()) break
+                        -1
+                    }
+
+                    if (read > 0) {
+                        loggedWaiting = false
+                        consecutiveErrors = 0
+                        writeSamples(out, sampleBuffer, read, byteBuffer)
+                    } else if (read < 0) {
+                        if (stopRequested.get()) break
+                        consecutiveErrors++
+                        if (consecutiveErrors >= MAX_CONSECUTIVE_READ_ERRORS) {
+                            System.err.println("$FATAL_PREFIX Ses okuma hatasi (read=$read, tekrar=$consecutiveErrors)")
+                            break
+                        }
+                        Thread.sleep(EMPTY_READ_SLEEP_MS)
+                    } else {
+                        if (!loggedWaiting) {
+                            loggedWaiting = true
+                            System.out.println("Ses kaynagi gecici olarak bos (read=0), bekleniyor")
+                        }
+                        Thread.sleep(EMPTY_READ_SLEEP_MS)
+                    }
+                }
+
+                try {
+                    out.flush()
+                } catch (_: Throwable) {
+                }
+                try {
+                    out.fd.sync()
+                } catch (_: Throwable) {
+                }
             }
         } catch (t: Throwable) {
+            System.err.println("$FATAL_PREFIX ${t.javaClass.simpleName}: ${t.message}")
             t.printStackTrace(System.err)
             exitCode = 1
         } finally {
@@ -159,8 +174,123 @@ object RootAudioRecorder {
         exitProcess(exitCode)
     }
 
+    private fun writeSamples(
+        out: FileOutputStream,
+        samples: ShortArray,
+        count: Int,
+        byteBuffer: ByteArray
+    ) {
+        for (i in 0 until count) {
+            val sample = samples[i].toInt()
+            byteBuffer[i * 2] = (sample and 0xFF).toByte()
+            byteBuffer[i * 2 + 1] = ((sample shr 8) and 0xFF).toByte()
+        }
+        out.write(byteBuffer, 0, count * 2)
+    }
+
+    private fun sourcesForMode(mode: String): IntArray = when (mode) {
+        "voip" -> intArrayOf(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_CALL
+        )
+        "ambient" -> intArrayOf(
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.DEFAULT
+        )
+        else -> intArrayOf(
+            MediaRecorder.AudioSource.VOICE_CALL,
+            MediaRecorder.AudioSource.VOICE_DOWNLINK,
+            MediaRecorder.AudioSource.VOICE_UPLINK,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.MIC
+        )
+    }
+
     /**
-     * Nesli tukenmis bir read varsa stop dosyasi gorunene kadar bekler ve okumayi serbest birakir.
+     * Aday ses kaynaklarini sirayla acar ve kisa bir yoklama penceresinde gercekten PCM ornegi
+     * (read > 0) ureten ilk kaynagi dondurur. Boylece VoIP sirasinda VOICE_CALL acilip hic
+     * veri uretmezse veya hata donerse ayni UID 0 sureci icinde calisan kaynaga gecilir.
+     */
+    @SuppressLint("MissingPermission")
+    private fun openProducingRecord(
+        sources: IntArray,
+        bufferSize: Int,
+        probeBuffer: ShortArray,
+        stopFile: File,
+        parentPid: Int
+    ): Triple<AudioRecord, ShortArray, Int>? {
+        for ((index, source) in sources.withIndex()) {
+            if (stopRequested.get() || stopFile.exists()) return null
+            if (parentPid > 0 && !File("/proc/$parentPid").exists()) return null
+
+            var candidate: AudioRecord? = null
+            try {
+                candidate = AudioRecord(
+                    source,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AUDIO_FORMAT,
+                    bufferSize
+                )
+                if (candidate.state != AudioRecord.STATE_INITIALIZED) {
+                    candidate.release()
+                    continue
+                }
+                candidate.startRecording()
+                if (candidate.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                    runCatching { candidate.stop() }
+                    candidate.release()
+                    continue
+                }
+
+                val probeBudgetMs = if (index == 0 && source == MediaRecorder.AudioSource.VOICE_CALL) {
+                    GSM_PRIMARY_PROBE_MS
+                } else {
+                    FALLBACK_PROBE_MS
+                }
+                val deadline = SystemClock.elapsedRealtime() + probeBudgetMs
+                var errorCount = 0
+
+                while (SystemClock.elapsedRealtime() < deadline && !stopRequested.get() && !stopFile.exists()) {
+                    if (parentPid > 0 && !File("/proc/$parentPid").exists()) {
+                        runCatching { candidate.stop() }
+                        runCatching { candidate.release() }
+                        return null
+                    }
+                    val read = try {
+                        candidate.read(probeBuffer, 0, probeBuffer.size, AudioRecord.READ_NON_BLOCKING)
+                    } catch (_: Throwable) {
+                        -1
+                    }
+                    if (read > 0) {
+                        System.out.println("Ses kaynagi dogrulandi: $source (ilk okuma=$read)")
+                        return Triple(candidate, probeBuffer.copyOf(read), read)
+                    } else if (read < 0) {
+                        errorCount++
+                        if (errorCount >= 8) {
+                            System.out.println("Kaynak $source okuma hatasi verdi (read=$read), sonraki deneniyor")
+                            break
+                        }
+                    }
+                    Thread.sleep(EMPTY_READ_SLEEP_MS)
+                }
+
+                System.out.println("Kaynak $source yoklama suresinde veri uretmedi, sonraki deneniyor")
+                runCatching { candidate.stop() }
+                runCatching { candidate.release() }
+            } catch (t: Throwable) {
+                System.out.println("Kaynak $source acilamadi: ${t.message}")
+                runCatching { candidate?.stop() }
+                runCatching { candidate?.release() }
+            }
+        }
+        return null
+    }
+
+    /**
+     * Bloklayan bir read varsa stop dosyasi gorunene kadar bekler ve okumayi serbest birakir.
      */
     private fun startStopWatchdog(source: AudioRecord, stopFile: File, parentPid: Int): Thread {
         val watchdog = Thread({
@@ -169,7 +299,6 @@ object RootAudioRecorder {
                     val parentGone = parentPid > 0 && !File("/proc/$parentPid").exists()
                     if (stopFile.exists() || parentGone) {
                         stopRequested.set(true)
-                        // Bloklayan bir read varsa stop() onu hemen sonlandirir.
                         try {
                             source.stop()
                         } catch (_: Throwable) {
@@ -185,36 +314,6 @@ object RootAudioRecorder {
         watchdog.isDaemon = true
         watchdog.start()
         return watchdog
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun createRecord(bufferSize: Int): AudioRecord? {
-        val sources = intArrayOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.VOICE_DOWNLINK,
-            MediaRecorder.AudioSource.VOICE_UPLINK,
-            MediaRecorder.AudioSource.MIC
-        )
-
-        for (source in sources) {
-            try {
-                val candidate = AudioRecord(
-                    source,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AUDIO_FORMAT,
-                    bufferSize
-                )
-                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                    System.out.println("Ses kaynagi secildi: $source")
-                    return candidate
-                }
-                candidate.release()
-            } catch (t: Throwable) {
-                System.out.println("Kaynak $source acilamadi: ${t.message}")
-            }
-        }
-        return null
     }
 
     /**
@@ -263,7 +362,9 @@ object RootAudioRecorder {
                 t.printStackTrace(System.err)
             }
             try {
-                Os.chmod(outputFile.absolutePath, WORLD_READ_WRITE)
+                if (outputFile.exists()) {
+                    Os.chmod(outputFile.absolutePath, WORLD_READ_WRITE)
+                }
             } catch (_: Throwable) {
             }
             try {

@@ -35,7 +35,7 @@ class LogSuApp : Application() {
 
     companion object {
         private const val TAG = "LogSuApp"
-        private const val VOIP_START_DELAY_MS = 600L
+        private const val VOIP_START_DELAY_MS = 1200L
         private const val VOIP_STOP_DEBOUNCE_MS = 1500L
         const val CHANNEL_CALL_MONITOR = "logsu_call_monitor"
         const val CHANNEL_GUEST_GUARD = "logsu_guest_guard"
@@ -44,6 +44,7 @@ class LogSuApp : Application() {
     }
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val voipLock = Any()
     private var voipStartJob: Job? = null
     private var voipStopJob: Job? = null
     @Volatile
@@ -80,6 +81,9 @@ class LogSuApp : Application() {
 
     private fun setupVoipAudioModeWatcher() {
         val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            handleAudioModeChanged(AudioManager.MODE_IN_COMMUNICATION, audioManager)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.addOnModeChangedListener(ContextCompat.getMainExecutor(this)) { mode ->
                 handleAudioModeChanged(mode, audioManager)
@@ -100,45 +104,62 @@ class LogSuApp : Application() {
     }
 
     private fun handleAudioModeChanged(mode: Int, audioManager: AudioManager) {
-        if (mode == AudioManager.MODE_IN_COMMUNICATION) {
-            // Mod geri geldiyse bekleyen durdurma islemi iptal edilir.
-            voipStopJob?.cancel()
-            voipStopJob = null
-            if (isVoipCallActive) return
-            voipStartJob?.cancel()
-            voipStartJob = appScope.launch {
-                delay(VOIP_START_DELAY_MS)
-                if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) return@launch
-                if (isGsmCallBusy(audioManager)) {
-                    Log.d(TAG, "GSM aramasi suruyor, VoIP kaydi baslatilmiyor")
-                    return@launch
-                }
-                if (!isVoipCallActive) {
-                    isVoipCallActive = true
-                    CallMonitorService.startCall(this@LogSuApp, "WhatsApp Görüşmesi", CallType.WHATSAPP_CALL)
-                }
+        synchronized(voipLock) {
+            if (!CallMonitorService.isVoipRecordingActive && isVoipCallActive && voipStartJob?.isActive != true) {
+                isVoipCallActive = false
             }
-        } else {
-            voipStartJob?.cancel()
-            voipStartJob = null
-            if (!isVoipCallActive) return
-            // Cikista aninda durdurma yok: hoparlor/ahize/Bluetooth gecisleri ses modunu kisa sure degistirebilir.
-            voipStopJob?.cancel()
-            voipStopJob = appScope.launch {
-                delay(VOIP_STOP_DEBOUNCE_MS)
-                if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
-                    Log.d(TAG, "Ses modu geri geldi, VoIP kaydi surduruluyor")
-                    return@launch
+
+            if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+                voipStopJob?.cancel()
+                voipStopJob = null
+                if (isVoipCallActive) return
+                voipStartJob?.cancel()
+                voipStartJob = appScope.launch {
+                    delay(VOIP_START_DELAY_MS)
+                    if (audioManager.mode != AudioManager.MODE_IN_COMMUNICATION) return@launch
+                    if (isGsmCallBusy(audioManager)) {
+                        Log.d(TAG, "GSM aramasi suruyor, VoIP kaydi baslatilmiyor")
+                        return@launch
+                    }
+                    if (CallMonitorService.isAmbientRecordingFlow.value) {
+                        Log.d(TAG, "Ortam ses kaydi aktif, VoIP gecisi kaydi kesmiyor")
+                        return@launch
+                    }
+                    val shouldStart = synchronized(voipLock) {
+                        if (!isVoipCallActive) {
+                            isVoipCallActive = true
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (shouldStart) {
+                        CallMonitorService.startCall(this@LogSuApp, "WhatsApp Görüşmesi", CallType.WHATSAPP_CALL)
+                    }
                 }
-                if (isGsmCallBusy(audioManager)) {
-                    // GSM aramasinin kaydini VoIP izleyicisi durdurmamali; kapatmayi CallReceiver yonetir.
-                    // Bayrak korunur, boylece VoIP gorusmesi kapandiginda kayit kapanabilir.
-                    Log.i(TAG, "GSM aramasi suruyor, VoIP izleyicisi kaydi durdurmuyor")
-                    return@launch
-                }
-                if (isVoipCallActive) {
-                    isVoipCallActive = false
-                    CallMonitorService.stopCall(this@LogSuApp)
+            } else {
+                voipStartJob?.cancel()
+                voipStartJob = null
+                if (!isVoipCallActive && !CallMonitorService.isVoipRecordingActive) return
+                voipStopJob?.cancel()
+                voipStopJob = appScope.launch {
+                    delay(VOIP_STOP_DEBOUNCE_MS)
+                    if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) {
+                        Log.d(TAG, "Ses modu geri geldi, VoIP kaydi surduruluyor")
+                        return@launch
+                    }
+                    if (isGsmCallBusy(audioManager)) {
+                        Log.i(TAG, "GSM aramasi suruyor, VoIP izleyicisi kaydi durdurmuyor")
+                        return@launch
+                    }
+                    val shouldStop = synchronized(voipLock) {
+                        val active = isVoipCallActive || CallMonitorService.isVoipRecordingActive
+                        isVoipCallActive = false
+                        active
+                    }
+                    if (shouldStop) {
+                        CallMonitorService.stopCall(this@LogSuApp, onlyIfVoip = true)
+                    }
                 }
             }
         }

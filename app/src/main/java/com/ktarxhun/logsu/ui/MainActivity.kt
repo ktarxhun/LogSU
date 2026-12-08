@@ -29,15 +29,23 @@ import com.ktarxhun.logsu.ui.theme.*
 
 class MainActivity : FragmentActivity() {
 
+    companion object {
+        private const val STATE_PERMISSIONS_REQUESTED = "state_permissions_requested"
+    }
+
     private var isPromptInFlight = false
+    private var hasRequestedPermissionsThisSession = false
     private var permissionsFlowDone by mutableStateOf(false)
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
+        AppSessionLock.endInternalSystemPrompt()
         permissionsFlowDone = true
-        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO] ?: false
-        val phoneStateGranted = permissions[Manifest.permission.READ_PHONE_STATE] ?: false
+        val recordAudioGranted = permissions[Manifest.permission.RECORD_AUDIO]
+            ?: (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
+        val phoneStateGranted = permissions[Manifest.permission.READ_PHONE_STATE]
+            ?: (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED)
         if (!recordAudioGranted || !phoneStateGranted) {
             Toast.makeText(this, "Temel izinler verilmediğinde arama kaydı kısıtlanabilir.", Toast.LENGTH_LONG).show()
         }
@@ -47,11 +55,8 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        permissionsFlowDone = missingRequiredPermissions().isEmpty()
-
-        if (!AppSessionLock.isUnlocked) {
-            triggerBiometricAuth()
-        }
+        hasRequestedPermissionsThisSession = savedInstanceState?.getBoolean(STATE_PERMISSIONS_REQUESTED, false) ?: false
+        permissionsFlowDone = hasRequestedPermissionsThisSession || missingRequiredPermissions().isEmpty()
 
         setContent {
             LogSuTheme {
@@ -59,9 +64,7 @@ class MainActivity : FragmentActivity() {
 
                 LaunchedEffect(isUnlocked) {
                     if (isUnlocked) {
-                        requestRequiredPermissions()
-                    } else {
-                        permissionsFlowDone = missingRequiredPermissions().isEmpty()
+                        requestRequiredPermissionsOnce()
                     }
                 }
 
@@ -74,6 +77,11 @@ class MainActivity : FragmentActivity() {
                 }
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(STATE_PERMISSIONS_REQUESTED, hasRequestedPermissionsThisSession)
     }
 
     override fun onStart() {
@@ -118,13 +126,20 @@ class MainActivity : FragmentActivity() {
         }
     }
 
-    private fun requestRequiredPermissions() {
+    private fun requestRequiredPermissionsOnce() {
         val missing = missingRequiredPermissions()
-        if (missing.isEmpty()) {
+        if (missing.isEmpty() || hasRequestedPermissionsThisSession) {
             permissionsFlowDone = true
         } else {
+            hasRequestedPermissionsThisSession = true
             permissionsFlowDone = false
-            permissionLauncher.launch(missing.toTypedArray())
+            AppSessionLock.beginInternalSystemPrompt()
+            try {
+                permissionLauncher.launch(missing.toTypedArray())
+            } catch (_: Exception) {
+                AppSessionLock.endInternalSystemPrompt()
+                permissionsFlowDone = true
+            }
         }
     }
 }

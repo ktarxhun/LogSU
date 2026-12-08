@@ -1,18 +1,24 @@
 package com.ktarxhun.logsu.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.util.Log
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.ktarxhun.logsu.LogSuApp
 import com.ktarxhun.logsu.data.model.CallRecord
 import com.ktarxhun.logsu.data.model.CallType
@@ -21,6 +27,8 @@ import com.ktarxhun.logsu.root.RootShellManager
 import com.ktarxhun.logsu.stt.OfflineSpeechTranscriber
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,10 +37,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
 
 class CallMonitorService : Service() {
@@ -49,52 +59,87 @@ class CallMonitorService : Service() {
 
         private const val CALL_LOG_RETRY_DELAY_MS = 500L
         private const val CALL_LOG_QUERY_ATTEMPTS = 4
-        private const val CALL_LOG_STRICT_DISTANCE_MS = 5_000L
+        private const val CALL_LOG_STRICT_DISTANCE_MS = 45_000L
         private const val CALL_LOG_MATCH_WINDOW_MS = 120_000L
+
+        private val rootFallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private val _isAmbientRecordingFlow = MutableStateFlow(false)
         val isAmbientRecordingFlow = _isAmbientRecordingFlow.asStateFlow()
 
+        @Volatile
+        var isCallRecordingActive: Boolean = false
+            private set
+
+        @Volatile
+        var isVoipRecordingActive: Boolean = false
+            private set
+
+        @Volatile
+        private var instance: CallMonitorService? = null
+
+        fun updateActiveCallNumber(phoneNumber: String): Boolean {
+            if (phoneNumber.isBlank() || phoneNumber == "Bilinmeyen") return false
+            val svc = instance ?: return false
+            if (!svc.isRecording || svc.currentCallType == CallType.AMBIENT_RECORDING) return false
+            if (svc.currentPhoneNumber == "Bilinmeyen" || svc.currentPhoneNumber.isBlank()) {
+                svc.currentPhoneNumber = phoneNumber
+            }
+            return true
+        }
+
         fun startCall(context: Context, phoneNumber: String, callType: CallType) {
-            val intent = Intent(context, CallMonitorService::class.java).apply {
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
                 action = ACTION_START_CALL
                 putExtra(EXTRA_PHONE_NUMBER, phoneNumber)
                 putExtra(EXTRA_CALL_TYPE, callType.name)
             }
             var started = false
             try {
-                context.startForegroundService(intent)
+                appCtx.startForegroundService(intent)
                 started = true
             } catch (e: Exception) {
                 Log.w(TAG, "Standart startForegroundService basarisiz (${e.javaClass.simpleName}: ${e.message}), Root Shell deneniyor")
             }
 
             if (!started) {
-                startViaRoot(context, ACTION_START_CALL, phoneNumber, callType)
+                rootFallbackScope.launch {
+                    startViaRoot(appCtx, ACTION_START_CALL, phoneNumber, callType)
+                }
             }
         }
 
-        fun stopCall(context: Context) {
-            val intent = Intent(context, CallMonitorService::class.java).apply {
+        fun stopCall(context: Context, onlyIfVoip: Boolean = false) {
+            if (onlyIfVoip && !isVoipRecordingActive) return
+            if (!isCallRecordingActive && instance == null) return
+
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
                 action = ACTION_STOP_CALL
             }
             var stopped = false
             try {
-                context.startService(intent)
+                appCtx.startService(intent)
                 stopped = true
             } catch (e: Exception) {
                 Log.w(TAG, "Standart stopService basarisiz (${e.javaClass.simpleName}: ${e.message}), Root Shell deneniyor")
             }
 
             if (!stopped) {
-                stopViaRoot(context)
+                rootFallbackScope.launch {
+                    stopViaRoot(appCtx)
+                }
             }
         }
 
         private fun startViaRoot(context: Context, action: String, phoneNumber: String, callType: CallType) {
             val pkg = context.packageName
             val cls = CallMonitorService::class.java.name
-            val cmd = "am start-foreground-service -a ${RootShellManager.shellQuote(action)} --es ${RootShellManager.shellQuote(EXTRA_PHONE_NUMBER)} ${RootShellManager.shellQuote(phoneNumber)} --es ${RootShellManager.shellQuote(EXTRA_CALL_TYPE)} ${RootShellManager.shellQuote(callType.name)} ${RootShellManager.shellQuote("$pkg/$cls")}"
+            val cmd = "am start-foreground-service -a ${RootShellManager.shellQuote(action)} " +
+                "--es ${RootShellManager.shellQuote(EXTRA_PHONE_NUMBER)} ${RootShellManager.shellQuote(phoneNumber)} " +
+                "--es ${RootShellManager.shellQuote(EXTRA_CALL_TYPE)} ${RootShellManager.shellQuote(callType.name)} " +
+                RootShellManager.shellQuote("$pkg/$cls")
             RootShellManager.execute(cmd)
         }
 
@@ -113,33 +158,83 @@ class CallMonitorService : Service() {
             }
         }
 
-        fun startAmbientRecording(context: Context) {
+        fun startAmbientRecording(context: Context): Boolean {
+            val appCtx = context.applicationContext
+            if (isCallRecordingActive) {
+                showMainToast(appCtx, "Aktif arama kaydı sürerken ortam ses kaydı başlatılamaz.")
+                _isAmbientRecordingFlow.value = false
+                return false
+            }
+            if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                showMainToast(appCtx, "Mikrofon izni verilmediği için ses kaydı başlatılamadı.")
+                _isAmbientRecordingFlow.value = false
+                return false
+            }
             _isAmbientRecordingFlow.value = true
-            val intent = Intent(context, CallMonitorService::class.java).apply {
+            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
                 action = ACTION_START_AMBIENT
             }
-            context.startForegroundService(intent)
+            return try {
+                appCtx.startForegroundService(intent)
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Ortam ses kaydi servisi baslatilamadi", e)
+                _isAmbientRecordingFlow.value = false
+                showMainToast(appCtx, "Ses kaydı başlatılamadı: ${e.message ?: "servis hatası"}")
+                false
+            }
         }
 
         fun stopAmbientRecording(context: Context) {
             _isAmbientRecordingFlow.value = false
-            val intent = Intent(context, CallMonitorService::class.java).apply {
+            if (instance == null) return
+            val appCtx = context.applicationContext
+            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
                 action = ACTION_STOP_AMBIENT
             }
-            context.startService(intent)
+            try {
+                appCtx.startService(intent)
+            } catch (e: Exception) {
+                Log.w(TAG, "Ortam ses kaydi durdurma istegi gonderilemedi", e)
+            }
+        }
+
+        private fun showMainToast(context: Context, message: String) {
+            Handler(Looper.getMainLooper()).post {
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            }
         }
     }
+
+    private data class ActiveSession(
+        val generation: Long,
+        val startTimeMs: Long,
+        val callType: CallType,
+        val file: File
+    )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sessionMutex = Mutex()
     private val audioController = AudioCaptureController()
+    private val sessionGenCounter = AtomicLong(0L)
+
     @Volatile
     private var currentPhoneNumber: String = "Bilinmeyen"
+    @Volatile
     private var currentCallType: CallType = CallType.INCOMING_GSM
-    private var startTimeMs: Long = 0
-    private var audioFile: File? = null
+    @Volatile
+    private var activeSession: ActiveSession? = null
     @Volatile
     private var isRecording = false
+    @Volatile
+    private var isForegroundStarted = false
+    @Volatile
+    private var activeStartJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        instance = this
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -148,24 +243,41 @@ class CallMonitorService : Service() {
             ACTION_START_CALL -> {
                 val number = intent.getStringExtra(EXTRA_PHONE_NUMBER) ?: "Bilinmeyen"
                 val typeStr = intent.getStringExtra(EXTRA_CALL_TYPE) ?: CallType.INCOMING_GSM.name
-                val type = try { CallType.valueOf(typeStr) } catch (e: Exception) { CallType.INCOMING_GSM }
-                startRecordingSession(number, type)
+                val type = try { CallType.valueOf(typeStr) } catch (_: Exception) { CallType.INCOMING_GSM }
+                handleStartCall(number, type)
             }
             ACTION_STOP_CALL -> {
-                stopRecordingSession()
+                if (isRecording && currentCallType != CallType.AMBIENT_RECORDING) {
+                    stopRecordingSession()
+                } else if (!isRecording) {
+                    stopSelfIfIdle()
+                }
             }
             ACTION_START_AMBIENT -> {
-                startRecordingSession("Ortam Ses Kaydı", CallType.AMBIENT_RECORDING)
+                handleStartAmbient()
             }
             ACTION_STOP_AMBIENT -> {
-                stopRecordingSession()
+                if (isRecording && currentCallType == CallType.AMBIENT_RECORDING) {
+                    stopRecordingSession()
+                } else if (!isRecording) {
+                    _isAmbientRecordingFlow.value = false
+                    stopSelfIfIdle()
+                }
+            }
+            else -> {
+                if (!isRecording) {
+                    stopSelfIfIdle()
+                }
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun startRecordingSession(phoneNumber: String, callType: CallType) {
-        if (isRecording) {
+    private fun handleStartCall(phoneNumber: String, callType: CallType) {
+        if (isRecording && currentCallType != CallType.AMBIENT_RECORDING) {
+            if (!isForegroundStarted) {
+                ensureForeground(callType)
+            }
             if (phoneNumber.isNotBlank() && phoneNumber != "Bilinmeyen" &&
                 (currentPhoneNumber == "Bilinmeyen" || currentPhoneNumber.isBlank())
             ) {
@@ -173,17 +285,45 @@ class CallMonitorService : Service() {
             }
             return
         }
-        isRecording = true
-        startTimeMs = System.currentTimeMillis()
-        currentPhoneNumber = phoneNumber
-        currentCallType = callType
 
-        if (callType == CallType.AMBIENT_RECORDING) {
-            _isAmbientRecordingFlow.value = true
+        // Ortam ses kaydi surerken gelen arama varsa once ortam kaydini kaydedip kapat, sonra aramayi baslat.
+        if (isRecording && currentCallType == CallType.AMBIENT_RECORDING) {
+            if (!ensureForeground(callType)) return
+            val previous = detachActiveSession()
+            audioController.requestStop()
+            val prevStartJob = activeStartJob
+            // Yeni arama oturumunu hemen kaydet ki gecis sirasindaki ikinci OFFHOOK/IDLE yayini yarismasin.
+            val nextSession = allocateSession(phoneNumber, callType)
+            activeStartJob = serviceScope.launch {
+                prevStartJob?.join()
+                if (previous != null) {
+                    finalizeStoppedSession(previous, "Ortam Ses Kaydı", System.currentTimeMillis(), shutdownWhenDone = false)
+                }
+                runSessionStart(nextSession)
+            }
+            return
         }
 
+        startRecordingSessionInternal(phoneNumber, callType, foregroundReady = false)
+    }
+
+    private fun handleStartAmbient() {
+        if (isRecording) {
+            if (currentCallType != CallType.AMBIENT_RECORDING) {
+                if (!isForegroundStarted) ensureForeground(currentCallType)
+                _isAmbientRecordingFlow.value = false
+                showMainToast(applicationContext, "Aktif arama kaydı sürerken ortam ses kaydı başlatılamaz.")
+            } else if (!isForegroundStarted) {
+                ensureForeground(CallType.AMBIENT_RECORDING)
+            }
+            return
+        }
+        startRecordingSessionInternal("Ortam Ses Kaydı", CallType.AMBIENT_RECORDING, foregroundReady = false)
+    }
+
+    private fun ensureForeground(callType: CallType): Boolean {
         val notification = buildNotification(callType)
-        try {
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 try {
                     startForeground(
@@ -193,17 +333,10 @@ class CallMonitorService : Service() {
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
                     )
                 } catch (e: SecurityException) {
-                    val rootReady = RootShellManager.isRootCached() || RootShellManager.isRootAvailable()
-                    val audioPathInfo = if (rootReady) {
-                        "Cagri sesi root yardimci kaydedici ile alinacak."
-                    } else {
-                        "Root yok, uygulama UID'sindeki mikrofon sistem tarafindan sessize alinabilir."
-                    }
-                    Log.e(
+                    val rootReady = RootShellManager.isRootCached()
+                    Log.w(
                         TAG,
-                        "MICROPHONE FGS tipi reddedildi, specialUse ile devam ediliyor. " +
-                            "root=$rootReady. $audioPathInfo Hata: ${e.message}",
-                        e
+                        "MICROPHONE FGS tipi reddedildi, specialUse ile devam ediliyor (rootCached=$rootReady): ${e.message}"
                     )
                     startForeground(
                         1001,
@@ -220,99 +353,180 @@ class CallMonitorService : Service() {
             } else {
                 startForeground(1001, notification)
             }
+            isForegroundStarted = true
+            true
         } catch (e: Exception) {
             Log.e(TAG, "startForeground basarisiz oldu", e)
-            isRecording = false
-            stopSelf()
-            return
+            isForegroundStarted = false
+            false
         }
+    }
 
+    private fun allocateSession(phoneNumber: String, callType: CallType): ActiveSession {
+        val generation = sessionGenCounter.incrementAndGet()
+        val nowMs = System.currentTimeMillis()
         val dir = getRecordingsDir()
-        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date(startTimeMs))
+        val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(nowMs))
         val prefix = when (callType) {
             CallType.WHATSAPP_CALL -> "whatsapp"
             CallType.AMBIENT_RECORDING -> "ambient"
             else -> "call"
         }
-
         val targetFile = File(dir, "${prefix}_${timeStamp}.wav")
-        audioFile = targetFile
-        val isDualChannel = callType != CallType.AMBIENT_RECORDING
-        Log.i(TAG, "Ses kaydi oturumu baslatildi: $phoneNumber ($callType, dual=$isDualChannel)")
+        val session = ActiveSession(
+            generation = generation,
+            startTimeMs = nowMs,
+            callType = callType,
+            file = targetFile
+        )
+        isRecording = true
+        currentPhoneNumber = phoneNumber
+        currentCallType = callType
+        activeSession = session
+        syncStaticFlags(callType)
+        return session
+    }
 
-        serviceScope.launch {
-            if (!isRecording) return@launch
-            // Root baslangici (ART yukleme + AudioRecord) 9 sn kadar sessionMutex'i tutmaz;
-            // boylece siradaki durdurma istegi bu beklemeden gecikirmez.
-            val started = audioController.startRecording(
-                targetFile,
+    private fun startRecordingSessionInternal(
+        phoneNumber: String,
+        callType: CallType,
+        foregroundReady: Boolean
+    ) {
+        if (!foregroundReady && !ensureForeground(callType)) {
+            isRecording = false
+            syncStaticFlags(null)
+            stopSelf()
+            return
+        }
+
+        val session = allocateSession(phoneNumber, callType)
+        activeStartJob = serviceScope.launch {
+            runSessionStart(session)
+        }
+    }
+
+    private suspend fun runSessionStart(session: ActiveSession) {
+        val generation = session.generation
+        val callType = session.callType
+        val targetFile = session.file
+        val isDualChannel = callType != CallType.AMBIENT_RECORDING
+        val rootMode = when (callType) {
+            CallType.WHATSAPP_CALL -> "voip"
+            CallType.AMBIENT_RECORDING -> "ambient"
+            else -> "gsm"
+        }
+        Log.i(TAG, "Ses kaydi oturumu baslatildi: $currentPhoneNumber ($callType, dual=$isDualChannel, mode=$rootMode)")
+
+        val started = sessionMutex.withLock {
+            if (!isRecording || activeSession?.generation != generation) {
+                return@withLock false
+            }
+            audioController.startRecording(
+                targetWavFile = targetFile,
                 enableDualInternalMic = isDualChannel,
                 useRootCapture = isDualChannel,
-                rootApkPath = packageCodePath
+                rootApkPath = packageCodePath,
+                rootCaptureMode = rootMode
             )
-            if (!started) {
-                sessionMutex.withLock {
-                    if (isRecording) {
-                        Log.w(TAG, "Ses kaydi baslatilamadi, bos oturum kapatiliyor")
-                        isRecording = false
-                        if (callType == CallType.AMBIENT_RECORDING) {
-                            _isAmbientRecordingFlow.value = false
-                        }
-                        targetFile.delete()
-                        audioFile = null
-                    }
+        }
+
+        if (!started) {
+            var shouldShutdown = false
+            sessionMutex.withLock {
+                if (activeSession?.generation == generation) {
+                    Log.w(TAG, "Ses kaydi baslatilamadi, bos oturum kapatiliyor")
+                    isRecording = false
+                    activeSession = null
+                    syncStaticFlags(null)
+                    shouldShutdown = true
+                }
+                if (targetFile.exists() && targetFile.length() <= 44L) {
+                    runCatching { targetFile.delete() }
+                }
+            }
+            if (shouldShutdown) {
+                if (callType == CallType.AMBIENT_RECORDING) {
+                    showMainToast(applicationContext, "Ses kaydı başlatılamadı.")
                 }
                 shutdownIfIdle("kayit baslatilamadi")
-                return@launch
             }
-            if (!isRecording) {
-                // Baslatma sirasinda durdurma geldi; acilan kaynagi hemen kapat ve dosyayi temizle.
-                sessionMutex.withLock {
-                    runCatching { audioController.stopRecordingSuspend() }
-                    targetFile.delete()
-                    audioFile = null
-                }
-                shutdownIfIdle("kayit baslatilamadan durduruldu")
+        }
+        // Not: started == true iken oturum durdurulduysa, stopRecordingSession/onDestroy bu job'u
+        // join() ile bekleyip finalizeStoppedSession icinde durdurur ve gecerli sesi kaydeder.
+    }
+
+    private fun detachActiveSession(): ActiveSession? {
+        val current = activeSession
+        isRecording = false
+        activeSession = null
+        syncStaticFlags(null)
+        return current
+    }
+
+    private fun syncStaticFlags(activeType: CallType?) {
+        _isAmbientRecordingFlow.value = activeType == CallType.AMBIENT_RECORDING
+        isCallRecordingActive = activeType != null && activeType != CallType.AMBIENT_RECORDING
+        isVoipRecordingActive = activeType == CallType.WHATSAPP_CALL
+    }
+
+    private fun stopRecordingSession() {
+        val session = detachActiveSession() ?: run {
+            stopSelfIfIdle()
+            return
+        }
+        val endTimeMs = System.currentTimeMillis()
+        val capturedNumber = currentPhoneNumber
+        val pendingStart = activeStartJob
+        // Baslatma hala root bekleme dongusundeyse hemen iptal et.
+        audioController.requestStop()
+
+        serviceScope.launch {
+            withContext(NonCancellable) {
+                pendingStart?.join()
+                finalizeStoppedSession(session, capturedNumber, endTimeMs, shutdownWhenDone = true)
             }
         }
     }
 
-    private fun stopRecordingSession() {
-        if (!isRecording) return
-        isRecording = false
-        _isAmbientRecordingFlow.value = false
+    private suspend fun finalizeStoppedSession(
+        session: ActiveSession,
+        capturedNumber: String,
+        endTimeMs: Long,
+        shutdownWhenDone: Boolean
+    ) {
+        sessionMutex.withLock {
+            runCatching { audioController.stopRecordingSuspend() }
+                .onFailure { Log.e(TAG, "Ses kontrolcusu durdurma hatasi", it) }
+        }
 
-        val endTimeMs = System.currentTimeMillis()
-        val capturedFile = audioFile
-        val capturedType = currentCallType
-        val capturedStart = startTimeMs
+        val capturedFile = session.file
+        val capturedType = session.callType
+        val capturedStart = session.startTimeMs
 
-        serviceScope.launch {
-            sessionMutex.withLock {
-                audioController.stopRecordingSuspend()
-            }
+        val wavDurationSec = computeWavDurationSeconds(capturedFile)
+        val wallDurationSec = ((endTimeMs - capturedStart) / 1000L).coerceAtLeast(0L)
+        val durationSec = if (wavDurationSec > 0L) wavDurationSec else wallDurationSec
 
-            val capturedNumber = currentPhoneNumber
-            val wavDurationSec = computeWavDurationSeconds(capturedFile)
-            val wallDurationSec = ((endTimeMs - capturedStart) / 1000L).coerceAtLeast(0L)
-            val durationSec = if (wavDurationSec > 0) wavDurationSec else wallDurationSec
+        val hasValidAudio = capturedFile.exists() && capturedFile.length() > 44L
+        if (!hasValidAudio || durationSec < 1L) {
+            Log.w(TAG, "Bos veya 0 saniyelik kayit elendi (size=${capturedFile.length()}, sure=${durationSec}s)")
+            runCatching { capturedFile.delete() }
+            if (shutdownWhenDone) shutdownIfIdle("gecersiz kayit")
+            return
+        }
 
-            val hasValidAudio = capturedFile != null && capturedFile.exists() && capturedFile.length() > 44L
-            // Boş veya 1 saniyeden kısa hatalı kayıtları (00:00 hayalet kayıtları) kaydetme
-            if (!hasValidAudio || durationSec < 1L) {
-                Log.w(TAG, "Bos veya 0 saniyelik kayit elendi (size=${capturedFile?.length() ?: 0}, sure=${durationSec}s)")
-                capturedFile?.delete()
-                shutdownIfIdle("gecersiz kayit")
-                return@launch
-            }
+        var finalNumber = capturedNumber
+        var finalContactName: String? = null
+        var finalCallType = capturedType
 
-            var finalNumber = capturedNumber
-            var finalContactName: String? = null
-            var finalCallType = capturedType
-
-            if (capturedType == CallType.AMBIENT_RECORDING) {
+        when (capturedType) {
+            CallType.AMBIENT_RECORDING -> {
                 finalContactName = "Yüz Yüze / Ortam Kaydı"
-            } else {
+            }
+            CallType.WHATSAPP_CALL -> {
+                finalContactName = null
+            }
+            else -> {
                 if (finalNumber == "Bilinmeyen" || finalNumber.isBlank()) {
                     val logInfo = resolveCallInfoFromLog(capturedStart, endTimeMs)
                     if (logInfo != null) {
@@ -325,38 +539,57 @@ class CallMonitorService : Service() {
                     finalContactName = getContactName(finalNumber)
                 }
             }
-            val isContact = !finalContactName.isNullOrBlank()
+        }
+        val isContact = capturedType != CallType.AMBIENT_RECORDING && !finalContactName.isNullOrBlank()
 
-            val record = CallRecord(
-                phoneNumber = finalNumber,
-                contactName = finalContactName,
-                isContact = isContact,
-                callType = finalCallType,
-                startTime = capturedStart,
-                endTime = endTimeMs,
-                durationSeconds = durationSec,
-                audioFilePath = capturedFile!!.absolutePath,
-                videoFilePath = null,
-                touchFilePath = null,
-                transcript = null,
-                isLocked = false
-            )
+        val record = CallRecord(
+            phoneNumber = finalNumber,
+            contactName = finalContactName,
+            isContact = isContact,
+            callType = finalCallType,
+            startTime = capturedStart,
+            endTime = endTimeMs,
+            durationSeconds = durationSec,
+            audioFilePath = capturedFile.absolutePath,
+            videoFilePath = null,
+            touchFilePath = null,
+            transcript = null,
+            isLocked = false
+        )
 
-            val recordId = LogSuApp.instance.repository.insertCallRecord(record)
+        val recordId = runCatching {
+            LogSuApp.instance.repository.insertCallRecord(record)
+        }.onFailure {
+            Log.e(TAG, "Ses kaydi veritabanina eklenemedi", it)
+        }.getOrNull()
+
+        if (recordId != null) {
             Log.i(TAG, "Ses kaydi veritabanina eklendi, ID: $recordId (${durationSec}s)")
-
-            val transcriptText = OfflineSpeechTranscriber.transcribeCallSuspend(capturedFile)
+            val transcriptText = runCatching {
+                OfflineSpeechTranscriber.transcribeCallSuspend(capturedFile)
+            }.getOrDefault("")
             if (transcriptText.isNotBlank()) {
-                LogSuApp.instance.repository.updateTranscript(recordId, transcriptText)
+                runCatching { LogSuApp.instance.repository.updateTranscript(recordId, transcriptText) }
             }
+        }
 
+        if (shutdownWhenDone) {
             shutdownIfIdle("kayit tamamlandi")
+        }
+    }
+
+    private fun stopSelfIfIdle() {
+        if (!isRecording) {
+            if (isForegroundStarted) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                isForegroundStarted = false
+            }
+            stopSelf()
         }
     }
 
     /**
      * Servisi yalnizca bu sirada baska bir kayit baslamadiysa kapatir.
-     * Onceki oturumun kapanis coroutine'i yeni oturumu oldurmemelidir.
      */
     private suspend fun shutdownIfIdle(reason: String) {
         sessionMutex.withLock {
@@ -364,7 +597,10 @@ class CallMonitorService : Service() {
                 Log.i(TAG, "Baska kayit aktif, servis kapatilmiyor ($reason)")
                 return@withLock
             }
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (isForegroundStarted) {
+                runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                isForegroundStarted = false
+            }
             stopSelf()
         }
     }
@@ -405,8 +641,7 @@ class CallMonitorService : Service() {
 
     /**
      * Kaydin baslangic/bitis zamanina en yakin CallLog satirini secer.
-     * CallLog satiri IDLE yayinindan sonra 0.5-2 sn gecikmeyle yazilabildigi icin
-     * once dar, sonra genis pencerede birkac kez denenir.
+     * CallLog.Calls.DATE gelen aramada calma baslangici olabildigi icin 45 sn'lik siki pencere kullanilir.
      */
     private suspend fun resolveCallInfoFromLog(startMs: Long, endMs: Long): CallLogInfo? {
         repeat(CALL_LOG_QUERY_ATTEMPTS) { attempt ->
@@ -460,25 +695,30 @@ class CallMonitorService : Service() {
                     val num = it.getString(numberIdx)
                     if (num.isNullOrBlank()) continue
 
-                    val dateMs = it.getLong(dateIdx)
-                    val distance = when {
-                        dateMs in startMs..endMs -> 0L
-                        dateMs < startMs -> startMs - dateMs
-                        else -> dateMs - endMs
+                    val typeInt = it.getInt(typeIdx)
+                    val inferredType = when (typeInt) {
+                        CallLog.Calls.INCOMING_TYPE -> CallType.INCOMING_GSM
+                        CallLog.Calls.OUTGOING_TYPE -> CallType.OUTGOING_GSM
+                        CallLog.Calls.ANSWERED_EXTERNALLY_TYPE -> CallType.INCOMING_GSM
+                        else -> continue
                     }
+
+                    val dateMs = it.getLong(dateIdx)
+                    val durationSec = it.getLong(durationIdx).coerceAtLeast(0L)
+                    val callEndMs = dateMs + durationSec * 1000L
+
+                    val distance = when {
+                        dateMs in startMs..endMs || callEndMs in startMs..endMs -> 0L
+                        startMs in dateMs..callEndMs -> 0L
+                        dateMs < startMs -> startMs - callEndMs.coerceAtLeast(dateMs)
+                        else -> dateMs - endMs
+                    }.coerceAtLeast(0L)
                     if (distance > maxDistanceMs) continue
 
-                    val durationSec = it.getLong(durationIdx)
                     val durationDiff = abs(durationSec - expectedDurationSec).coerceAtMost(999L)
                     val score = distance * 1000L + durationDiff
                     if (score < bestScore) {
                         bestScore = score
-                        val typeInt = it.getInt(typeIdx)
-                        val inferredType = when (typeInt) {
-                            CallLog.Calls.INCOMING_TYPE -> CallType.INCOMING_GSM
-                            CallLog.Calls.OUTGOING_TYPE -> CallType.OUTGOING_GSM
-                            else -> null
-                        }
                         best = CallLogInfo(
                             number = num,
                             cachedName = it.getString(nameIdx),
@@ -506,7 +746,7 @@ class CallMonitorService : Service() {
                     it.getString(it.getColumnIndexOrThrow(ContactsContract.PhoneLookup.DISPLAY_NAME))
                 } else null
             }
-        } catch (e: Exception) {
+        } catch (_: Exception) {
             null
         }
     }
@@ -525,15 +765,25 @@ class CallMonitorService : Service() {
     }
 
     override fun onDestroy() {
-        _isAmbientRecordingFlow.value = false
-        isRecording = false
-        val hadActiveRecording = audioController.isActiveRecording()
+        val lingeringSession = detachActiveSession()
+        val capturedNum = currentPhoneNumber
+        val pendingStart = activeStartJob
+        isForegroundStarted = false
+        instance = null
+        audioController.requestStop()
+        val needsCleanup = lingeringSession != null || audioController.isActiveRecording() || pendingStart?.isActive == true
         serviceScope.cancel()
-        if (hadActiveRecording) {
-            // serviceScope iptal edildigi icin aktif kayit bagimsiz kapsamda duzgun kapatilir (WAV basligi yazilir).
+        if (needsCleanup) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                sessionMutex.withLock {
-                    runCatching { audioController.stopRecordingSuspend() }
+                runCatching { pendingStart?.join() }
+                if (lingeringSession != null) {
+                    runCatching {
+                        finalizeStoppedSession(lingeringSession, capturedNum, System.currentTimeMillis(), shutdownWhenDone = false)
+                    }
+                } else {
+                    sessionMutex.withLock {
+                        runCatching { audioController.stopRecordingSuspend() }
+                    }
                 }
                 Log.i(TAG, "Servis kapanirken aktif ses kaydi durduruldu")
             }

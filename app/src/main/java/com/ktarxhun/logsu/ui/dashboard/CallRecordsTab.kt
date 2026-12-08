@@ -48,7 +48,7 @@ fun CallRecordsTab(
         else {
             records.filter {
                 (it.contactName?.contains(searchQuery, ignoreCase = true) == true) ||
-                it.phoneNumber.contains(searchQuery) ||
+                it.phoneNumber.contains(searchQuery, ignoreCase = true) ||
                 (it.transcript?.contains(searchQuery, ignoreCase = true) == true)
             }
         }
@@ -252,11 +252,16 @@ fun CallRecordCard(
                     )
                 }
 
-                IconButton(onClick = onExportToGallery, enabled = !isExporting) {
+                val hasAudioFile = !record.audioFilePath.isNullOrBlank()
+                IconButton(onClick = onExportToGallery, enabled = !isExporting && hasAudioFile) {
                     if (isExporting) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AccentPrimary)
                     } else {
-                        Icon(Icons.Default.Movie, contentDescription = "Galeriye Kaydet", tint = AccentPrimary)
+                        Icon(
+                            Icons.Default.Movie,
+                            contentDescription = "Galeriye Kaydet",
+                            tint = if (hasAudioFile) AccentPrimary else TextSecondary.copy(alpha = 0.4f)
+                        )
                     }
                 }
 
