@@ -133,12 +133,12 @@ class ScreenRecordController {
                             "com.ktarxhun.logsu.root.RootDisplayRecorder " +
                             "${RootShellManager.shellQuote(segFile.absolutePath)} $width $height $bitRate " +
                             "${RootShellManager.shellQuote(stopFile.absolutePath)} $appPid $MAX_RECORD_DURATION_MS " +
-                            ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
+                            "</dev/null >/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
                     } else {
                         synchronized(activeProcessLock) { activeStopFile = null }
                         "screenrecord --bit-rate $bitRate --size $resolvedSize --time-limit $nativeTimeLimitArg " +
                             "${RootShellManager.shellQuote(segFile.absolutePath)} " +
-                            ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
+                            "</dev/null >/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
                     }
 
                     val pidStr = RootShellManager.executeSingle(cmd).trim()

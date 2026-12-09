@@ -482,7 +482,7 @@ class AudioCaptureController {
             "${RootShellManager.shellQuote(stopFile.absolutePath)} " +
             "${Process.myPid()} " +
             "${RootShellManager.shellQuote(mode)} " +
-            ">/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
+            "</dev/null >/dev/null 2>${RootShellManager.shellQuote(errFile.absolutePath)} & echo \$!"
 
         val pidStr = RootShellManager.executeSingle(cmd).trim()
         val pid = pidStr.lineSequence().map { it.trim() }.lastOrNull()?.toIntOrNull() ?: -1

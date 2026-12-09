@@ -120,6 +120,7 @@ object RootAudioRecorder {
                 watchdog = startStopWatchdog(source, stopFile, parentPid)
 
                 var loggedWaiting = false
+                var consecutiveEmptyReads = 0
                 var consecutiveErrors = 0
 
                 while (!stopRequested.get()) {
@@ -138,6 +139,7 @@ object RootAudioRecorder {
 
                     if (read > 0) {
                         loggedWaiting = false
+                        consecutiveEmptyReads = 0
                         consecutiveErrors = 0
                         writeSamples(out, sampleBuffer, read, byteBuffer)
                     } else if (read < 0) {
@@ -149,7 +151,8 @@ object RootAudioRecorder {
                         }
                         Thread.sleep(EMPTY_READ_SLEEP_MS)
                     } else {
-                        if (!loggedWaiting) {
+                        consecutiveEmptyReads++
+                        if (!loggedWaiting && consecutiveEmptyReads >= 50) {
                             loggedWaiting = true
                             System.out.println("Ses kaynagi gecici olarak bos (read=0), bekleniyor")
                         }

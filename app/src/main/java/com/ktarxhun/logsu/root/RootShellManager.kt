@@ -100,7 +100,9 @@ object RootShellManager {
                 Log.w(TAG, "Root kabugu yok, komut calistirilmadi: ${preview(cmd)}")
                 return emptyList()
             }
-            val result = shell.newJob().add(cmd).exec()
+            val out = ArrayList<String>()
+            val err = ArrayList<String>()
+            val result = shell.newJob().add(cmd).to(out, err).exec()
             if (!result.isSuccess) {
                 Log.e(
                     TAG,
