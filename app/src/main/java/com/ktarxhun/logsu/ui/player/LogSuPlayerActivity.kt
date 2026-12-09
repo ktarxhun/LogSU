@@ -12,9 +12,16 @@ import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.annotation.OptIn
 import androidx.exifinterface.media.ExifInterface
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -33,13 +40,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.exp
+import kotlin.math.sin
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.fragment.app.FragmentActivity
 import androidx.media3.common.AudioAttributes
@@ -241,17 +253,25 @@ internal fun findActiveTouchesAt(
         }
     }
 
-    val result = ArrayList<TouchEvent>(4)
+    // Her yuva (parmak) icin yalnizca o anki oynatma konumuna EN YAKIN tek DOWN olayini sec.
+    // 16 ms ornekleme ile olusan ust uste binen halka yigini (iz) boylece parmak basina tek daireye iner.
+    val bestPerSlot = HashMap<Int, TouchEvent>()
+    val bestDeltaPerSlot = HashMap<Int, Long>()
     var idx = low
     while (idx < sortedEvents.size) {
         val ev = sortedEvents[idx]
         if (ev.timestampMs > maxTs) break
         if (ev.action == 0) {
-            result.add(ev)
+            val delta = kotlin.math.abs(ev.timestampMs - currentPlaybackMs)
+            val prev = bestDeltaPerSlot[ev.slot]
+            if (prev == null || delta < prev) {
+                bestDeltaPerSlot[ev.slot] = delta
+                bestPerSlot[ev.slot] = ev
+            }
         }
         idx++
     }
-    return result
+    return bestPerSlot.values.toList()
 }
 
 internal fun resolveNormalizedTouchPoint(touch: TouchEvent): Pair<Float, Float> {
@@ -419,7 +439,11 @@ fun CallAudioPlayerScreen(
 
     var micEnabled by remember { mutableStateOf(channelProcessor.leftEnabled) }
     var callerEnabled by remember { mutableStateOf(channelProcessor.rightEnabled) }
+    var micGain by remember { mutableFloatStateOf(channelProcessor.leftGain) }
+    var callerGain by remember { mutableFloatStateOf(channelProcessor.rightGain) }
     var audioChannels by remember { mutableIntStateOf(1) }
+    var waveform by remember { mutableStateOf<WavWaveformExtractor.Waveform?>(null) }
+    var exportingChannel by remember { mutableStateOf<GalleryExporter.ExportChannel?>(null) }
 
     val exoPlayer = remember { getExoPlayer() }
 
@@ -430,9 +454,14 @@ fun CallAudioPlayerScreen(
             channelProcessor.leftEnabled = true
             channelProcessor.rightEnabled = true
             channelProcessor.boostEnabled = false
+            channelProcessor.leftGain = 1.0f
+            channelProcessor.rightGain = 1.0f
             micEnabled = true
             callerEnabled = true
+            micGain = 1.0f
+            callerGain = 1.0f
         }
+        waveform = null
 
         val rec = withContext(Dispatchers.IO) {
             LogSuApp.instance.repository.getCallRecordById(recordId)
@@ -460,6 +489,7 @@ fun CallAudioPlayerScreen(
             GalleryExporter.readWavInfo(file)?.channels ?: 1
         }
         audioChannels = channels
+        waveform = withContext(Dispatchers.IO) { WavWaveformExtractor.extract(file) }
         if (isNewMedia) {
             val mediaItem = MediaItem.fromUri(Uri.fromFile(file))
             exoPlayer.setMediaItem(mediaItem)
@@ -577,76 +607,114 @@ fun CallAudioPlayerScreen(
                 }
             }
 
-            CallPlaybackCard(exoPlayer = exoPlayer)
+            val playerState by rememberPlayerState(exoPlayer, pollIntervalMs = 80L)
+            val durationMs = playerState.durationMs
+            val playFraction = if (durationMs > 0L) {
+                (playerState.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+            } else 0f
+            val isPlaying = playerState.isPlaying
 
-            // Ses Kontrolleri: Aramalarda Mikrofon / Arayan seçimi; Ses Kaydında kanal seçimi yok
-            if (!isAmbient && audioChannels >= 2) {
-                Spacer(modifier = Modifier.height(14.dp))
-
-                Card(
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = DarkSurface),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            text = "Ses Kanalları",
-                            color = TextPrimary,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 14.sp
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            ChannelToggleButton(
-                                label = "Mikrofon",
-                                selected = micEnabled,
-                                activeColor = AccentPrimary,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    micEnabled = !micEnabled
-                                    channelProcessor.leftEnabled = micEnabled
-                                }
-                            )
-                            ChannelToggleButton(
-                                label = "Arayan",
-                                selected = callerEnabled,
-                                activeColor = AccentSecondary,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    callerEnabled = !callerEnabled
-                                    channelProcessor.rightEnabled = callerEnabled
-                                }
-                            )
+            val exportSide: (GalleryExporter.ExportChannel) -> Unit = { ch ->
+                val rec = record
+                val audioPath = rec?.audioFilePath
+                if (rec != null && !audioPath.isNullOrBlank()) {
+                    exportingChannel = ch
+                    scope.launch {
+                        try {
+                            val title = if (isAmbient) "Ses Kaydı #${rec.id}" else (rec.contactName ?: rec.phoneNumber)
+                            val subtitle = FormatUtils.formatShortDate(rec.startTime)
+                            GalleryExporter.exportAudioAsVideoToGallery(
+                                context = context,
+                                audioFile = File(audioPath),
+                                title = title,
+                                subtitle = subtitle,
+                                channel = ch
+                            ) { _, _ -> }
+                        } finally {
+                            exportingChannel = null
                         }
                     }
                 }
             }
 
+            val seekTo: (Float) -> Unit = { frac ->
+                if (durationMs > 0L) exoPlayer.seekTo((frac * durationMs).toLong())
+            }
+
+            CallPlaybackCard(exoPlayer = exoPlayer, playerState = playerState)
+
             Spacer(modifier = Modifier.height(14.dp))
 
-            Card(
-                shape = RoundedCornerShape(16.dp),
-                colors = CardDefaults.cardColors(containerColor = DarkSurface),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text(
-                        text = "Transkript",
-                        fontWeight = FontWeight.Bold,
-                        color = TextPrimary,
-                        fontSize = 14.sp
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = record?.transcript ?: "Transkript metni bulunamadı.",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp
-                    )
-                }
+            val wf = waveform
+            if (!isAmbient && audioChannels >= 2) {
+                // Stereo kayit: iki ayri dalga kutusu (Sen = Mikrofon, Karsi Taraf = kisi/numara).
+                WaveformChannelCard(
+                    label = "Sen",
+                    sublabel = "Mikrofon",
+                    accent = AccentPrimary,
+                    envelope = wf?.left,
+                    enabled = micEnabled,
+                    gain = micGain,
+                    playFraction = playFraction,
+                    isPlaying = isPlaying,
+                    exporting = exportingChannel == GalleryExporter.ExportChannel.LEFT_ONLY,
+                    onToggle = {
+                        micEnabled = !micEnabled
+                        channelProcessor.leftEnabled = micEnabled
+                    },
+                    onGainChange = {
+                        micGain = it
+                        channelProcessor.leftGain = it
+                    },
+                    onSeek = seekTo,
+                    onExport = { exportSide(GalleryExporter.ExportChannel.LEFT_ONLY) }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                WaveformChannelCard(
+                    label = "Karşı Taraf",
+                    sublabel = record?.contactName ?: record?.phoneNumber ?: "Bilinmeyen",
+                    accent = AccentSecondary,
+                    envelope = wf?.right ?: wf?.left,
+                    enabled = callerEnabled,
+                    gain = callerGain,
+                    playFraction = playFraction,
+                    isPlaying = isPlaying,
+                    exporting = exportingChannel == GalleryExporter.ExportChannel.RIGHT_ONLY,
+                    onToggle = {
+                        callerEnabled = !callerEnabled
+                        channelProcessor.rightEnabled = callerEnabled
+                    },
+                    onGainChange = {
+                        callerGain = it
+                        channelProcessor.rightGain = it
+                    },
+                    onSeek = seekTo,
+                    onExport = { exportSide(GalleryExporter.ExportChannel.RIGHT_ONLY) }
+                )
+            } else {
+                // Mono eski kayit veya ses kaydi: tek dalga kutusu (geriye donuk uyum).
+                val singleLabel = if (isAmbient) "Kayıt" else (record?.contactName ?: record?.phoneNumber ?: "Ses")
+                WaveformChannelCard(
+                    label = singleLabel,
+                    sublabel = null,
+                    accent = AccentPrimary,
+                    envelope = wf?.left,
+                    enabled = micEnabled,
+                    gain = micGain,
+                    playFraction = playFraction,
+                    isPlaying = isPlaying,
+                    exporting = exportingChannel == GalleryExporter.ExportChannel.ALL,
+                    onToggle = {
+                        micEnabled = !micEnabled
+                        channelProcessor.leftEnabled = micEnabled
+                    },
+                    onGainChange = {
+                        micGain = it
+                        channelProcessor.leftGain = it
+                    },
+                    onSeek = seekTo,
+                    onExport = { exportSide(GalleryExporter.ExportChannel.ALL) }
+                )
             }
         }
     }
@@ -674,8 +742,7 @@ fun CallAudioPlayerScreen(
 }
 
 @Composable
-private fun CallPlaybackCard(exoPlayer: ExoPlayer) {
-    val playerState by rememberPlayerState(exoPlayer, pollIntervalMs = 100L)
+private fun CallPlaybackCard(exoPlayer: ExoPlayer, playerState: PlaybackUiState) {
     val isPlaying = playerState.isPlaying
     val currentPosMs = playerState.positionMs
     val durationMs = playerState.durationMs
@@ -776,31 +843,196 @@ private fun CallPlaybackCard(exoPlayer: ExoPlayer) {
     }
 }
 
+/**
+ * Tek bir ses kanalini (Sen / Karsi Taraf / mono Ses) gosteren etkilesimli dalga formu kutusu.
+ * - Baslikta sustur/ac dugmesi, kanal adi ve o kanali tek basina videoya aktarma dugmesi.
+ * - Konustukca canli titreyen dalga formu (oynarken calma kafasina yakin barlar nabiz gibi oynar).
+ * - Dalga uzerine dokunup surukleyerek saniye atlama (onSeek 0f..1f).
+ * - Altta o kanalin ses seviyesi (gain) kaydiragi (0f..1.5f).
+ */
 @Composable
-private fun ChannelToggleButton(
+private fun WaveformChannelCard(
     label: String,
-    selected: Boolean,
-    activeColor: ComposeColor,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    sublabel: String?,
+    accent: ComposeColor,
+    envelope: FloatArray?,
+    enabled: Boolean,
+    gain: Float,
+    playFraction: Float,
+    isPlaying: Boolean,
+    exporting: Boolean,
+    onToggle: () -> Unit,
+    onGainChange: (Float) -> Unit,
+    onSeek: (Float) -> Unit,
+    onExport: () -> Unit
 ) {
-    Button(
-        onClick = onClick,
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (selected) activeColor.copy(alpha = 0.22f) else DarkSurfaceVariant,
-            contentColor = if (selected) activeColor else TextSecondary
+    val infinite = rememberInfiniteTransition(label = "wave")
+    val phase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900),
+            repeatMode = RepeatMode.Restart
         ),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
-        modifier = modifier
+        label = "phase"
+    )
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = DarkSurface),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        Icon(
-            imageVector = if (selected) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-            contentDescription = null,
-            modifier = Modifier.size(16.dp)
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onToggle, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = if (enabled) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                        contentDescription = if (enabled) "Sustur" else "Aç",
+                        tint = if (enabled) accent else TextSecondary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = label,
+                        color = if (enabled) TextPrimary else TextSecondary,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        maxLines = 1
+                    )
+                    if (!sublabel.isNullOrBlank()) {
+                        Text(text = sublabel, color = TextSecondary, fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+                IconButton(onClick = onExport, enabled = !exporting, modifier = Modifier.size(34.dp)) {
+                    if (exporting) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = accent)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Movie,
+                            contentDescription = "Bu kanalı videoya kaydet",
+                            tint = accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            WaveformCanvas(
+                envelope = envelope,
+                accent = accent,
+                enabled = enabled,
+                playFraction = playFraction,
+                isPlaying = isPlaying,
+                phase = phase,
+                onSeek = onSeek
+            )
+
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                    contentDescription = null,
+                    tint = TextSecondary,
+                    modifier = Modifier.size(15.dp)
+                )
+                Slider(
+                    value = gain,
+                    onValueChange = onGainChange,
+                    valueRange = 0f..1.5f,
+                    enabled = enabled,
+                    colors = SliderDefaults.colors(
+                        thumbColor = accent,
+                        activeTrackColor = accent,
+                        inactiveTrackColor = BorderColor
+                    ),
+                    modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                )
+                Text(
+                    text = "%${(gain * 100).toInt()}",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    modifier = Modifier.width(44.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WaveformCanvas(
+    envelope: FloatArray?,
+    accent: ComposeColor,
+    enabled: Boolean,
+    playFraction: Float,
+    isPlaying: Boolean,
+    phase: Float,
+    onSeek: (Float) -> Unit
+) {
+    val bars = envelope
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(DarkSurfaceVariant)
+            .pointerInput(bars) {
+                detectTapGestures { pos ->
+                    val w = size.width.toFloat()
+                    if (w > 0f) onSeek((pos.x / w).coerceIn(0f, 1f))
+                }
+            }
+            .pointerInput(bars) {
+                detectHorizontalDragGestures { change, _ ->
+                    val w = size.width.toFloat()
+                    if (w > 0f) onSeek((change.position.x / w).coerceIn(0f, 1f))
+                }
+            }
+    ) {
+        if (bars == null || bars.isEmpty()) return@Canvas
+        val count = bars.size
+        val widthPx = size.width
+        val heightPx = size.height
+        val centerY = heightPx / 2f
+        val barSpacing = widthPx / count
+        val barWidth = (barSpacing * 0.55f).coerceAtLeast(1.5f)
+        val playedBars = (playFraction * count).toInt()
+        val baseColor = if (enabled) accent else accent.copy(alpha = 0.35f)
+        val dimColor = baseColor.copy(alpha = if (enabled) 0.3f else 0.18f)
+
+        for (i in 0 until count) {
+            val amp = bars[i].coerceIn(0f, 1f)
+            // Calma kafasina yakin barlarda nabiz; oynatilirken hafif titreme efekti.
+            val modulation = if (isPlaying) {
+                val distance = kotlin.math.abs(i - playedBars).toFloat()
+                val nearFactor = exp(-(distance * distance) / 60f) // calma kafasina yakinlik
+                1f + 0.35f * nearFactor * sin(phase + i * 0.35f)
+            } else {
+                1f
+            }
+            val barHeight = (amp * heightPx * 0.82f * modulation).coerceIn(2f, heightPx)
+            val x = i * barSpacing + (barSpacing - barWidth) / 2f
+            drawRoundRect(
+                color = if (i <= playedBars) baseColor else dimColor,
+                topLeft = Offset(x, centerY - barHeight / 2f),
+                size = Size(barWidth, barHeight),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+
+        // Calma kafasi cizgisi.
+        val headX = (playFraction * widthPx).coerceIn(0f, widthPx)
+        drawLine(
+            color = ComposeColor.White.copy(alpha = 0.85f),
+            start = Offset(headX, 4f),
+            end = Offset(headX, heightPx - 4f),
+            strokeWidth = 2.5f,
+            cap = StrokeCap.Round
         )
-        Spacer(modifier = Modifier.width(6.dp))
-        Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
     }
 }
 
@@ -1092,7 +1324,7 @@ fun GuestSessionPlayerScreen(
                 }
                 Spacer(modifier = Modifier.height(12.dp))
             } else if (hasAudio) {
-                CallPlaybackCard(exoPlayer = exoPlayer)
+                CallPlaybackCard(exoPlayer = exoPlayer, playerState = videoPlayerState)
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
@@ -1167,6 +1399,10 @@ private fun TouchOverlayCanvas(
     Canvas(modifier = modifier) {
         if (touchEvents.isEmpty()) return@Canvas
         val activeTouches = findActiveTouchesAt(touchEvents, currentPlaybackMs, windowMs = 120L)
+        // Halka boyutu video genisligine orantili (sabit dp degil): kucuk minyatur oynaticida
+        // dev gorunen dokunma noktasi sorunu giderilir. Gercek parmak izine yakin orta kucuklukte.
+        val outerRadius = size.width * 0.042f
+        val innerRadius = size.width * 0.018f
         for (touch in activeTouches) {
             val (nx, ny) = resolveNormalizedTouchPoint(touch)
             val cx = nx * size.width
@@ -1174,12 +1410,12 @@ private fun TouchOverlayCanvas(
 
             drawCircle(
                 color = AccentSecondary.copy(alpha = 0.5f),
-                radius = 15.dp.toPx(),
+                radius = outerRadius,
                 center = Offset(cx, cy)
             )
             drawCircle(
                 color = AccentPrimary.copy(alpha = 0.95f),
-                radius = 5.5.dp.toPx(),
+                radius = innerRadius,
                 center = Offset(cx, cy)
             )
         }

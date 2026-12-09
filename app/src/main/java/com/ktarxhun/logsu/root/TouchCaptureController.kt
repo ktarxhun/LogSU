@@ -29,6 +29,12 @@ class TouchCaptureController {
     /**
      * Dokunmatik giris aygitini dinleyerek normalize edilmis (0.0..1.0) koordinatlari
      * .touch dosyasina yazar.
+     *
+     * Zaman damgasi olarak HAM `SystemClock.elapsedRealtime()` (mutlak, sistem geneli monotonik)
+     * yazilir; oturum kapanisinda ScreenRecordController segment `.sync` zaman cizelgesine gore
+     * video PTS'sine yeniden eslenir. Boylece app_process ekran kaydinin ~2 sn gec baslamasindan
+     * kaynaklanan dokunma gecikmesi ve ekran-kapali bosluklar sifirlanir.
+     * `startTimeMs` artik zaman damgasinda kullanilmaz (geriye donuk imza korundu).
      */
     fun startCapture(outputTouchFile: File, startTimeMs: Long) {
         synchronized(processLock) {
@@ -77,18 +83,30 @@ class TouchCaptureController {
                 }
 
                 val reader = BufferedReader(InputStreamReader(proc.inputStream))
-                val initialOffsetMs = (System.currentTimeMillis() - startTimeMs).coerceAtLeast(0L)
-                val captureBaseElapsedMs = SystemClock.elapsedRealtime()
 
                 var currentSlot = 0
                 val activeSlots = HashSet<Int>()
-                var currentX = 0f
-                var currentY = 0f
-                var isDown = false
-                var wasDown = false
-                var hasBtnTouch = false
+                // Slot bazli konum: X ve Y gelmeden (0,0) yazilmasin.
+                val slotX = HashMap<Int, Float>()
+                val slotY = HashMap<Int, Float>()
+                val slotHasPos = HashSet<Int>()
+                val slotLastWriteMs = HashMap<Int, Long>()
+                // Tek dokunmali (BTN_TOUCH tabanli, MT olmayan) aygitlar icin yedek durum.
+                var btnTouchDown = false
+                var hasMtSlots = false
+                // 120 Hz ekranlarda ~16 ms ornekleme ile temiz kayit.
+                val sampleIntervalMs = 16L
 
                 outputTouchFile.bufferedWriter().use { writer ->
+                    fun writeEvent(slot: Int, action: Int, nowMs: Long) {
+                        val nx = deviceInfo.normalizeX(slotX[slot] ?: return)
+                        val ny = deviceInfo.normalizeY(slotY[slot] ?: return)
+                        val event = TouchEvent(nowMs, nx, ny, action, slot)
+                        writer.write(event.toLogLine())
+                        writer.newLine()
+                        writer.flush()
+                    }
+
                     var line: String? = reader.readLine()
                     while (isCapturing && isActive && line != null) {
                         val trimmed = line.trim()
@@ -103,41 +121,58 @@ class TouchCaptureController {
                             val lastToken = tokens.lastOrNull() ?: ""
 
                             if (trimmed.contains("ABS_MT_SLOT")) {
+                                hasMtSlots = true
                                 lastToken.toIntOrNull(16)?.let { currentSlot = it }
                             } else if (trimmed.contains("ABS_MT_POSITION_X") || trimmed.contains(" 0035 ")) {
-                                val hexVal = lastToken.toLongOrNull(16)?.toFloat()
-                                if (hexVal != null) currentX = hexVal
+                                lastToken.toLongOrNull(16)?.toFloat()?.let { x ->
+                                    slotX[currentSlot] = x
+                                    if (slotY.containsKey(currentSlot)) slotHasPos.add(currentSlot)
+                                }
                             } else if (trimmed.contains("ABS_MT_POSITION_Y") || trimmed.contains(" 0036 ")) {
-                                val hexVal = lastToken.toLongOrNull(16)?.toFloat()
-                                if (hexVal != null) currentY = hexVal
+                                lastToken.toLongOrNull(16)?.toFloat()?.let { y ->
+                                    slotY[currentSlot] = y
+                                    if (slotX.containsKey(currentSlot)) slotHasPos.add(currentSlot)
+                                }
                             } else if (trimmed.contains("ABS_MT_TRACKING_ID")) {
+                                hasMtSlots = true
                                 if (lastToken.contains("ffffffff", ignoreCase = true)) {
+                                    // Parmak kaldirildi: son konumda bir UP olayi yaz, sonra yuvayi temizle.
+                                    if (currentSlot in activeSlots && currentSlot in slotHasPos) {
+                                        writeEvent(currentSlot, 1, SystemClock.elapsedRealtime())
+                                    }
                                     activeSlots.remove(currentSlot)
+                                    slotHasPos.remove(currentSlot)
+                                    slotX.remove(currentSlot)
+                                    slotY.remove(currentSlot)
+                                    slotLastWriteMs.remove(currentSlot)
                                 } else {
                                     activeSlots.add(currentSlot)
                                 }
-                                if (!hasBtnTouch) {
-                                    isDown = activeSlots.isNotEmpty()
-                                }
                             } else if (trimmed.contains("BTN_TOUCH")) {
-                                hasBtnTouch = true
                                 if (trimmed.contains("DOWN")) {
-                                    isDown = true
+                                    btnTouchDown = true
+                                    if (!hasMtSlots) activeSlots.add(0)
                                 } else if (trimmed.contains("UP")) {
-                                    isDown = false
-                                    activeSlots.clear()
+                                    btnTouchDown = false
+                                    if (!hasMtSlots) {
+                                        if (0 in slotHasPos) writeEvent(0, 1, SystemClock.elapsedRealtime())
+                                        activeSlots.clear()
+                                        slotHasPos.clear()
+                                        slotX.clear()
+                                        slotY.clear()
+                                        slotLastWriteMs.clear()
+                                    }
                                 }
                             } else if (trimmed.contains("SYN_REPORT")) {
-                                if (isDown || wasDown) {
-                                    val relTime = initialOffsetMs + (SystemClock.elapsedRealtime() - captureBaseElapsedMs)
-                                    val action = if (isDown) 0 else 1
-                                    val normX = deviceInfo.normalizeX(currentX)
-                                    val normY = deviceInfo.normalizeY(currentY)
-                                    val event = TouchEvent(relTime, normX, normY, action)
-                                    writer.write(event.toLogLine())
-                                    writer.newLine()
-                                    writer.flush()
-                                    wasDown = isDown
+                                val nowMs = SystemClock.elapsedRealtime()
+                                // Her aktif ve konumu bilinen yuva icin (en fazla ~16 ms'de bir) DOWN olayi yaz.
+                                val slotsToWrite = if (hasMtSlots) activeSlots else if (btnTouchDown) setOf(0) else emptySet()
+                                for (slot in slotsToWrite) {
+                                    if (slot !in slotHasPos) continue
+                                    val last = slotLastWriteMs[slot] ?: 0L
+                                    if (nowMs - last < sampleIntervalMs) continue
+                                    slotLastWriteMs[slot] = nowMs
+                                    writeEvent(slot, 0, nowMs)
                                 }
                             }
                         }

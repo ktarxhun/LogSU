@@ -2,7 +2,6 @@ package com.ktarxhun.logsu.ui.dashboard
 
 import android.content.Context
 import android.widget.Toast
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -10,7 +9,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -37,21 +35,17 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
     var isRootGranted by remember { mutableStateOf(RootShellManager.isRootCached()) }
 
     val scope = rememberCoroutineScope()
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
 
     val callsListState = rememberLazyListState()
-    val ambientListState = rememberLazyListState()
     val guestListState = rememberLazyListState()
 
     val allCallRecords by LogSuApp.instance.repository.allCallRecords.collectAsState(initial = emptyList())
     val guestSessions by LogSuApp.instance.repository.allGuestSessions.collectAsState(initial = emptyList())
-    val isAmbientRecording by CallMonitorService.isAmbientRecordingFlow.collectAsState()
 
+    // Ortam ses kaydi ozelligi kaldirildi; eski AMBIENT_RECORDING kayitlari aramalar listesinden gizlenir.
     val callsOnly = remember(allCallRecords) {
         allCallRecords.filter { it.callType != CallType.AMBIENT_RECORDING }
-    }
-    val ambientOnly = remember(allCallRecords) {
-        allCallRecords.filter { it.callType == CallType.AMBIENT_RECORDING }
     }
 
     // Ön planda arka plan thread'inde etkileşimli root kontrolü (Magisk/KSU penceresini tetikler)
@@ -114,45 +108,6 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
         containerColor = DarkBackground
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            AnimatedVisibility(visible = isAmbientRecording) {
-                Card(
-                    shape = RoundedCornerShape(0.dp),
-                    colors = CardDefaults.cardColors(containerColor = AccentRed.copy(alpha = 0.2f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(10.dp)
-                                    .clip(CircleShape)
-                                    .background(AccentRed)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Ortam Ses Kaydı Devam Ediyor",
-                                color = AccentRed,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp
-                            )
-                        }
-
-                        TextButton(
-                            onClick = { CallMonitorService.stopAmbientRecording(context) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
-                        ) {
-                            Text("Durdur & Kaydet", color = AccentRed, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                        }
-                    }
-                }
-            }
-
             TabRow(
                 selectedTabIndex = pagerState.currentPage,
                 containerColor = DarkBackground,
@@ -168,12 +123,6 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
                 Tab(
                     selected = pagerState.currentPage == 1,
                     onClick = { scope.launch { pagerState.animateScrollToPage(1) } },
-                    text = { Text("Ses Kaydı (${ambientOnly.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
-                    icon = { Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                )
-                Tab(
-                    selected = pagerState.currentPage == 2,
-                    onClick = { scope.launch { pagerState.animateScrollToPage(2) } },
                     text = { Text("Emanet (${guestSessions.size})", fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
                     icon = { Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp)) }
                 )
@@ -181,7 +130,7 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
 
             HorizontalPager(
                 state = pagerState,
-                beyondBoundsPageCount = 2,
+                beyondBoundsPageCount = 1,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 when (page) {
@@ -204,21 +153,7 @@ fun DashboardScreen(context: Context, permissionsReady: Boolean = true) {
                         },
                         context = context
                     )
-                    1 -> AmbientRecordsTab(
-                        records = ambientOnly,
-                        listState = ambientListState,
-                        onDelete = { record ->
-                            scope.launch {
-                                try {
-                                    LogSuApp.instance.repository.deleteCallRecord(record)
-                                } catch (e: Exception) {
-                                    Toast.makeText(context, "Dosyalar silinemedi. Kayıt korundu, tekrar deneyin.", Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        },
-                        context = context
-                    )
-                    2 -> GuestSessionsTab(
+                    1 -> GuestSessionsTab(
                         sessions = guestSessions,
                         listState = guestListState,
                         context = context,

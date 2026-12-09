@@ -22,6 +22,20 @@ object GalleryExporter {
     private const val EOS_DRAIN_TIMEOUT_MS = 8_000L
     private val UNSAFE_FILE_CHARS = Regex("""[^A-Za-z0-9._-]""")
 
+    /** Tek kanal disa aktarma secimi: tumu, yalniz sol (Sen) veya yalniz sag (Karsi Taraf). */
+    enum class ExportChannel { ALL, LEFT_ONLY, RIGHT_ONLY }
+
+    /**
+     * Ornekleme hizi ve kanal sayisina gore guvenli AAC-LC bitrate secer.
+     * FDK/Qualcomm AAC kodlayici 16 kHz mono'da ~96 kbps ustunu reddedip kirpma/hata uretebildigi icin
+     * sabit 128 kbps yerine orana gore sinirlandirilir.
+     */
+    internal fun safeAacBitrate(sampleRate: Int, channels: Int): Int = when {
+        channels >= 2 && sampleRate >= 44100 -> 128000
+        channels >= 2 || sampleRate >= 44100 -> 96000 // 16 kHz stereo veya 44.1 kHz mono
+        else -> 64000 // 16 kHz mono
+    }
+
     internal fun sanitizeFileName(raw: String, fallback: String = "LogSU_Kayit"): String {
         val cleaned = raw.trim().replace(UNSAFE_FILE_CHARS, "_").trim('_')
         return if (cleaned.isNotEmpty()) cleaned.take(80) else fallback
@@ -197,19 +211,34 @@ object GalleryExporter {
         audioFile: File,
         title: String,
         subtitle: String,
+        channel: ExportChannel = ExportChannel.ALL,
         onDone: (Boolean, String?) -> Unit
     ) = withContext(Dispatchers.IO) {
         val readableAudio = File(context.cacheDir, "src_aud_exp_${System.currentTimeMillis()}.wav")
+        val channelWav = File(context.cacheDir, "src_aud_ch_${System.currentTimeMillis()}.wav")
         val tempMp4 = File(context.cacheDir, "export_audio_${System.currentTimeMillis()}.mp4")
         try {
-            val sourceAudio = if (audioFile.exists()) ensureReadableFile(audioFile, readableAudio) else audioFile
-            val wavInfo = readWavInfo(sourceAudio)
+            val readableSource = if (audioFile.exists()) ensureReadableFile(audioFile, readableAudio) else audioFile
+            var wavInfo = readWavInfo(readableSource)
             if (wavInfo == null || wavInfo.dataSize <= 0L) {
                 withContext(Dispatchers.Main) {
                     Toast.makeText(context, "Ses dosyası bulunamadı veya boş!", Toast.LENGTH_SHORT).show()
                     onDone(false, null)
                 }
                 return@withContext
+            }
+
+            // Tek kanal istenirse (ve kayit gercekten stereo ise) o kanali mono WAV'a cikar.
+            var sourceAudio = readableSource
+            if (channel != ExportChannel.ALL && wavInfo.channels >= 2) {
+                val extracted = extractSingleChannelWav(readableSource, wavInfo, channel, channelWav)
+                if (extracted != null) {
+                    val extractedInfo = readWavInfo(extracted)
+                    if (extractedInfo != null && extractedInfo.dataSize > 0L) {
+                        sourceAudio = extracted
+                        wavInfo = extractedInfo
+                    }
+                }
             }
 
             val bytesPerSec = wavInfo.sampleRate.toLong() * wavInfo.channels.toLong() * (wavInfo.bitsPerSample / 8L)
@@ -219,10 +248,15 @@ object GalleryExporter {
                 1L
             }
 
+            val channelSuffix = when (channel) {
+                ExportChannel.LEFT_ONLY -> " - Sen"
+                ExportChannel.RIGHT_ONLY -> " - Karşı Taraf"
+                ExportChannel.ALL -> ""
+            }
             // 768x1280 hem 128-byte donanım hizalamasına (Snapdragon) tam uyumludur hem dikey 9:15 orandadır
             val width = 768
             val height = 1280
-            val posterBitmap = createEmblemPoster(width, height, title, subtitle)
+            val posterBitmap = createEmblemPoster(width, height, title + channelSuffix, subtitle)
             val success = encodeAudioAndImageToMp4(sourceAudio, wavInfo, posterBitmap, tempMp4, durationSec, width, height)
             posterBitmap.recycle()
 
@@ -247,6 +281,89 @@ object GalleryExporter {
         } finally {
             tempMp4.delete()
             readableAudio.delete()
+            channelWav.delete()
+        }
+    }
+
+    /**
+     * Stereo PCM16 WAV'in tek kanalini (sol=Sen / sag=Karsi Taraf) mono WAV olarak cikarir.
+     * Mono kaynak veya ALL icin cagrilmaz. Basarisizsa null doner (cagiran orijinali kullanir).
+     */
+    private fun extractSingleChannelWav(
+        src: File,
+        info: WavInfo,
+        channel: ExportChannel,
+        dest: File
+    ): File? {
+        if (info.channels < 2 || info.bitsPerSample != 16) return null
+        val takeRight = channel == ExportChannel.RIGHT_ONLY
+        return try {
+            FileInputStream(src).use { fis ->
+                skipFully(fis, info.dataOffset)
+                FileOutputStream(dest).use { fos ->
+                    fos.write(ByteArray(44)) // placeholder, sonda guncellenir
+                    val frameBytes = 4 // stereo PCM16: 2 kanal * 2 bayt
+                    val inBuf = ByteArray(8192 - (8192 % frameBytes))
+                    val outBuf = ByteArray(inBuf.size / 2)
+                    var totalMono = 0L
+                    while (true) {
+                        val read = fis.read(inBuf)
+                        if (read < frameBytes) break
+                        val frames = read / frameBytes
+                        var o = 0
+                        for (f in 0 until frames) {
+                            val base = f * frameBytes + if (takeRight) 2 else 0
+                            outBuf[o++] = inBuf[base]
+                            outBuf[o++] = inBuf[base + 1]
+                        }
+                        fos.write(outBuf, 0, o)
+                        totalMono += o
+                    }
+                    fos.flush()
+                    writeMonoWavHeader(dest, info.sampleRate, totalMono)
+                }
+            }
+            if (dest.exists() && dest.length() > 44L) dest else null
+        } catch (e: Exception) {
+            Log.e(TAG, "Tek kanal cikarma hatasi", e)
+            null
+        }
+    }
+
+    /** dest dosyasinin basina 1 kanal (mono) PCM16 RIFF basligi yazar. */
+    private fun writeMonoWavHeader(dest: File, sampleRate: Int, dataLen: Long) {
+        val channels = 1
+        val safeRate = sampleRate.coerceAtLeast(8000)
+        val byteRate = safeRate * channels * 2
+        val totalDataLen = dataLen + 36
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        header[4] = (totalDataLen and 0xff).toByte()
+        header[5] = ((totalDataLen shr 8) and 0xff).toByte()
+        header[6] = ((totalDataLen shr 16) and 0xff).toByte()
+        header[7] = ((totalDataLen shr 24) and 0xff).toByte()
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        header[16] = 16; header[20] = 1
+        header[22] = channels.toByte()
+        header[24] = (safeRate and 0xff).toByte()
+        header[25] = ((safeRate shr 8) and 0xff).toByte()
+        header[26] = ((safeRate shr 16) and 0xff).toByte()
+        header[27] = ((safeRate shr 24) and 0xff).toByte()
+        header[28] = (byteRate and 0xff).toByte()
+        header[29] = ((byteRate shr 8) and 0xff).toByte()
+        header[30] = ((byteRate shr 16) and 0xff).toByte()
+        header[31] = ((byteRate shr 24) and 0xff).toByte()
+        header[32] = (channels * 2).toByte()
+        header[34] = 16
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        header[40] = (dataLen and 0xff).toByte()
+        header[41] = ((dataLen shr 8) and 0xff).toByte()
+        header[42] = ((dataLen shr 16) and 0xff).toByte()
+        header[43] = ((dataLen shr 24) and 0xff).toByte()
+        java.io.RandomAccessFile(dest, "rw").use { raf ->
+            raf.seek(0)
+            raf.write(header)
         }
     }
 
@@ -318,7 +435,7 @@ object GalleryExporter {
             val muxerVideoTrack = muxer.addTrack(videoFormat)
 
             val audioFormat = MediaFormat.createAudioFormat("audio/mp4a-latm", wavInfo.sampleRate, wavInfo.channels).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+                setInteger(MediaFormat.KEY_BIT_RATE, safeAacBitrate(wavInfo.sampleRate, wavInfo.channels))
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
@@ -480,7 +597,7 @@ object GalleryExporter {
 
             // AAC Audio Encoder
             val audioFormat = MediaFormat.createAudioFormat("audio/mp4a-latm", wavInfo.sampleRate, wavInfo.channels).apply {
-                setInteger(MediaFormat.KEY_BIT_RATE, 128000)
+                setInteger(MediaFormat.KEY_BIT_RATE, safeAacBitrate(wavInfo.sampleRate, wavInfo.channels))
                 setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
             }
@@ -523,7 +640,8 @@ object GalleryExporter {
             var audioEos = false
             var pcmEosSentAt = 0L
 
-            val totalVideoFrames = durationSec.coerceAtLeast(1L)
+            // En az 2 kare (pts 0 ve pts durationSec) uret; tek kare pts=0 kalirsa MP4 duration=0.000000 cikar.
+            val totalVideoFrames = (durationSec + 1L).coerceAtLeast(2L)
             var videoFramesSent = 0L
             var videoInputEos = false
             var videoEos = false

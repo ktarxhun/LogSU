@@ -11,6 +11,7 @@ import android.os.Process
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
+import com.ktarxhun.logsu.data.model.TouchEvent
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -24,8 +25,75 @@ class ScreenRecordController {
         private const val MAX_RECORD_DURATION_MS = 60L * 60L * 1000L
         private const val MAX_CONSECUTIVE_FAILURES = 5
         private const val MAX_SHORT_SIDE_PX = 1080
+        // Segmentler arasi birlestirmede eklenen ~1 kare (33333 us) boslugun ms karsiligi.
+        private const val INTER_SEGMENT_GAP_MS = 33L
         private val SEGMENT_NAME_REGEX = Regex(""".*_seg\d+\.mp4""")
         private val STOP_FLAG_REGEX = Regex("""rec_stop_\d+\.flag""")
+
+        /**
+         * `RootDisplayRecorder` tarafindan segment yanina yazilan `.sync` dosyasini okur:
+         * "<ilkKareElapsedMs> <segmentSuresiMs>". Gecersizse null.
+         */
+        internal fun readSegmentSyncFile(syncFile: File): Pair<Long, Long>? {
+            return try {
+                if (!syncFile.exists()) return null
+                val parts = syncFile.readText().trim().split(Regex("\\s+"))
+                val firstFrame = parts.getOrNull(0)?.toLongOrNull() ?: return null
+                val duration = parts.getOrNull(1)?.toLongOrNull() ?: return null
+                if (firstFrame <= 0L || duration < 0L) return null
+                firstFrame to duration
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        /**
+         * Gecerli segmentlerin `.sync` dosyalarindan birlestirilmis video zaman cizelgesini kurar.
+         * Herhangi bir segmentin `.sync` dosyasi yoksa (ornegin native screenrecord yedegi) bos liste
+         * doner; bu durumda dokunma yeniden eslemesi guvenli sekilde atlanir.
+         */
+        internal fun buildSegmentTimeline(syncPairs: List<Pair<Long, Long>?>): List<SegmentSync> {
+            if (syncPairs.isEmpty() || syncPairs.any { it == null }) return emptyList()
+            val timeline = ArrayList<SegmentSync>(syncPairs.size)
+            var mergedStart = 0L
+            for (pair in syncPairs) {
+                val (firstFrame, duration) = pair!!
+                timeline.add(SegmentSync(firstFrame, duration, mergedStart))
+                mergedStart += duration + INTER_SEGMENT_GAP_MS
+            }
+            return timeline
+        }
+
+        /**
+         * Mutlak `elapsedRealtime` dokunma zaman damgasini birlestirilmis video konumuna (ms) esler.
+         * Olay hicbir segmentin suresine denk gelmiyorsa (baslangictaki ~2 sn gecikme veya ekran-kapali
+         * bosluk) null doner ve olay atilir.
+         */
+        internal fun mapTouchTimestamp(absElapsedMs: Long, timeline: List<SegmentSync>): Long? {
+            for (seg in timeline) {
+                val segEnd = seg.firstFrameElapsedMs + seg.durationMs
+                if (absElapsedMs in seg.firstFrameElapsedMs..segEnd) {
+                    return seg.mergedStartMs + (absElapsedMs - seg.firstFrameElapsedMs)
+                }
+            }
+            return null
+        }
+
+        /**
+         * Ham `.touch` satirlarini (mutlak elapsedRealtime) segment zaman cizelgesine gore
+         * video-goreli ms'ye yeniden esler. Zaman cizelgesi bossa satirlar oldugu gibi birakilir.
+         */
+        internal fun remapTouchLines(rawLines: List<String>, timeline: List<SegmentSync>): List<String> {
+            if (timeline.isEmpty()) return rawLines
+            val out = ArrayList<String>(rawLines.size)
+            for (line in rawLines) {
+                if (line.isBlank()) continue
+                val ev = TouchEvent.fromLogLine(line) ?: continue
+                val mapped = mapTouchTimestamp(ev.timestampMs, timeline) ?: continue
+                out.add(ev.copy(timestampMs = mapped).toLogLine())
+            }
+            return out
+        }
 
         internal fun normalizeVideoDimensions(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
             val safeW = rawWidth.coerceAtLeast(240)
@@ -42,6 +110,17 @@ class ScreenRecordController {
             return scaledW to scaledH
         }
     }
+
+    /**
+     * Birlestirilmis videodaki tek bir ekran kaydi segmentinin zaman konumu.
+     * [firstFrameElapsedMs] segmentin ilk karesinin mutlak `SystemClock.elapsedRealtime()` degeri,
+     * [durationMs] segment video suresi, [mergedStartMs] ise segmentin nihai videodaki baslangic ofseti.
+     */
+    data class SegmentSync(
+        val firstFrameElapsedMs: Long,
+        val durationMs: Long,
+        val mergedStartMs: Long
+    )
 
     private val stateMutex = Mutex()
     private val activeProcessLock = Any()
@@ -71,7 +150,7 @@ class ScreenRecordController {
     suspend fun startRecording(
         context: Context,
         outputFile: File,
-        bitRate: Int = 10000000,
+        bitRate: Int = 4000000,
         size: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         stateMutex.withLock {
@@ -307,6 +386,11 @@ class ScreenRecordController {
             for (file in staleSegments) {
                 runCatching {
                     RootShellManager.execute("rm -f ${RootShellManager.shellQuote(file.absolutePath)} 2>/dev/null")
+                    // Segmentin dokunma senkron yardimci dosyasini da temizle.
+                    val sync = File("${file.absolutePath}.sync")
+                    if (sync.exists() && !sync.delete()) {
+                        RootShellManager.execute("rm -f ${RootShellManager.shellQuote(sync.absolutePath)} 2>/dev/null")
+                    }
                 }.onFailure { Log.w(TAG, "Artik segment silinemedi: ${file.name}", it) }
             }
         }
@@ -371,9 +455,11 @@ class ScreenRecordController {
      * Ekran kaydini zarifce durdurur, MP4 moov atomunun kapanmasini bekler
      * ve varsa coklu segmentleri tek dosyada birlestirir.
      */
-    suspend fun stopRecording(): Unit = withContext(Dispatchers.IO) {
+    suspend fun stopRecording(): List<SegmentSync> = withContext(Dispatchers.IO) {
         shouldRecord = false
         stateMutex.withLock {
+            var resultTimeline: List<SegmentSync> = emptyList()
+            val syncFilesToClean = ArrayList<File>()
             val (pid, stopFile) = claimActiveProcess()
             try {
                 if (pid > 0 || stopFile != null) {
@@ -387,10 +473,16 @@ class ScreenRecordController {
 
                 val finalOutput = targetOutputFile
                 val snapshotSegments = synchronized(segmentFiles) { segmentFiles.toList() }
+                snapshotSegments.forEach { syncFilesToClean.add(File("${it.absolutePath}.sync")) }
                 val validSegments = snapshotSegments.filter { seg ->
                     RootShellManager.execute("chmod 666 ${RootShellManager.shellQuote(seg.absolutePath)} 2>/dev/null")
                     seg.exists() && seg.length() > 1024L
                 }
+
+                // Dokunma senkronu icin segment zaman cizelgesini .sync dosyalarindan (RootDisplayRecorder) kur.
+                // Siralama birlestirmeyle ayni: segmentFiles ekleme sirasi korunur.
+                val syncPairs = validSegments.map { readSegmentSyncFile(File("${it.absolutePath}.sync")) }
+                resultTimeline = buildSegmentTimeline(syncPairs)
 
                 if (finalOutput != null && validSegments.isNotEmpty()) {
                     val quotedOut = RootShellManager.shellQuote(finalOutput.absolutePath)
@@ -453,8 +545,16 @@ class ScreenRecordController {
                 }
                 supervisorJob = null
                 segmentFiles.clear()
+                // Dokunma senkron yardimci dosyalarini (.sync) temizle.
+                syncFilesToClean.forEach { sf ->
+                    runCatching {
+                        if (sf.exists() && !sf.delete()) {
+                            RootShellManager.execute("rm -f ${RootShellManager.shellQuote(sf.absolutePath)} 2>/dev/null")
+                        }
+                    }
+                }
             }
-            Unit
+            resultTimeline
         }
     }
 

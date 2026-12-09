@@ -27,7 +27,9 @@ object RootDisplayRecorder {
 
     // stopFile hic olusmazsa (uygulama sureci olurse) kayit sonsuza kadar acik kalmasin.
     private const val DEFAULT_MAX_DURATION_MS = 60L * 60L * 1000L
-    private const val MAX_OUTPUT_BYTES = 3_500_000_000L
+    // Depolama korumasi: tek segment ust siniri ve bagimsiz root-seviyesi bos alan esigi.
+    private const val MAX_OUTPUT_BYTES = 1_800_000_000L
+    private const val MIN_FREE_BYTES = 1_000_000_000L
 
     @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
     @JvmStatic
@@ -66,6 +68,9 @@ object RootDisplayRecorder {
         var releaseDisplayMethod: java.lang.reflect.Method? = null
         var callbackObj: Any? = null
         var exitCode = 0
+        // finally icinde .sync dosyasina yazilacagi icin dis kapsamda tutulur.
+        var firstFrameElapsedMs = -1L
+        var lastWrittenPtsUs = -1L
 
         try {
             File(outputPath).parentFile?.mkdirs()
@@ -135,7 +140,6 @@ object RootDisplayRecorder {
             var eosSignaled = false
             var eosDeadlineMs = 0L
             var firstPtsUs = -1L
-            var lastWrittenPtsUs = -1L
             var nextWatchdogCheckMs = startTimeMs + 2_000L
             var nextSizeCheckMs = startTimeMs + 5_000L
 
@@ -164,8 +168,18 @@ object RootDisplayRecorder {
                         }
                     } else if (now >= nextSizeCheckMs) {
                         nextSizeCheckMs = now + 5_000L
-                        if (File(outputPath).length() > MAX_OUTPUT_BYTES) {
+                        val outFile = File(outputPath)
+                        if (outFile.length() > MAX_OUTPUT_BYTES) {
                             requestEos("Azami dosya boyutu asildi, kayit kapatiliyor.")
+                        } else {
+                            val free = try {
+                                outFile.usableSpace
+                            } catch (_: Throwable) {
+                                Long.MAX_VALUE
+                            }
+                            if (free in 1 until MIN_FREE_BYTES) {
+                                requestEos("Bos depolama alani 1 GB altina indi, kayit kapatiliyor.")
+                            }
                         }
                     }
                 }
@@ -191,6 +205,8 @@ object RootDisplayRecorder {
                         ) {
                             if (firstPtsUs < 0L) {
                                 firstPtsUs = bufferInfo.presentationTimeUs
+                                // Ilk kare yakalandigi andaki sistem-geneli monotonik saat: dokunma senkronu icin.
+                                firstFrameElapsedMs = SystemClock.elapsedRealtime()
                             }
                             var normalizedPts = (bufferInfo.presentationTimeUs - firstPtsUs).coerceAtLeast(0L)
                             if (normalizedPts <= lastWrittenPtsUs) {
@@ -245,6 +261,16 @@ object RootDisplayRecorder {
                 val outFile = File(outputPath)
                 if (outFile.exists()) {
                     Os.chmod(outFile.absolutePath, 438)
+                }
+            } catch (_: Throwable) {
+            }
+            // Dokunma senkronu icin segment zaman cizelgesini yaz: <ilkKareElapsedMs> <segmentSuresiMs>.
+            try {
+                if (firstFrameElapsedMs > 0L) {
+                    val durationMs = if (lastWrittenPtsUs > 0L) (lastWrittenPtsUs / 1000L) else 0L
+                    val syncFile = File("$outputPath.sync")
+                    syncFile.writeText("$firstFrameElapsedMs $durationMs")
+                    Os.chmod(syncFile.absolutePath, 438)
                 }
             } catch (_: Throwable) {
             }

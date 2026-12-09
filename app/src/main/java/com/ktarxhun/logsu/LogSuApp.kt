@@ -121,10 +121,6 @@ class LogSuApp : Application() {
                         Log.d(TAG, "GSM veya baska arama kaydi suruyor, VoIP kaydi baslatilmiyor")
                         return@launch
                     }
-                    if (CallMonitorService.isAmbientRecordingFlow.value) {
-                        Log.d(TAG, "Ortam ses kaydi aktif, VoIP gecisi kaydi kesmiyor")
-                        return@launch
-                    }
                     val shouldStart = synchronized(voipLock) {
                         if (!isVoipCallActive) {
                             isVoipCallActive = true

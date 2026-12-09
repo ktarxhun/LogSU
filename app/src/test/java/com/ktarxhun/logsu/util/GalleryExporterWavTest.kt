@@ -85,4 +85,18 @@ class GalleryExporterWavTest {
         assertEquals("LogSU_Emanet_1", GalleryExporter.sanitizeFileName("LogSU/Emanet:1"))
         assertEquals("LogSU_Kayit", GalleryExporter.sanitizeFileName("   ///   "))
     }
+
+    @Test
+    fun safeAacBitrateMatchesSampleRateAndChannels() {
+        // 16 kHz mono -> 64 kbps (FDK/Qualcomm AAC ust sinirini asmaz)
+        assertEquals(64000, GalleryExporter.safeAacBitrate(16000, 1))
+        // 16 kHz stereo -> 96 kbps
+        assertEquals(96000, GalleryExporter.safeAacBitrate(16000, 2))
+        // 44.1 kHz mono -> 96 kbps
+        assertEquals(96000, GalleryExporter.safeAacBitrate(44100, 1))
+        // 44.1 kHz stereo -> 128 kbps
+        assertEquals(128000, GalleryExporter.safeAacBitrate(44100, 2))
+        // 48 kHz stereo -> 128 kbps
+        assertEquals(128000, GalleryExporter.safeAacBitrate(48000, 2))
+    }
 }

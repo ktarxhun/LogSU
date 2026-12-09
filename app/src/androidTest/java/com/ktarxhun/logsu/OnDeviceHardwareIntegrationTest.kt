@@ -16,7 +16,6 @@ import com.ktarxhun.logsu.data.db.LogSuDatabase
 import com.ktarxhun.logsu.data.model.CallRecord
 import com.ktarxhun.logsu.data.model.CallType
 import com.ktarxhun.logsu.data.repository.RecordRepository
-import com.ktarxhun.logsu.stt.OfflineSpeechTranscriber
 import com.ktarxhun.logsu.ui.player.StereoChannelControlAudioProcessor
 import com.ktarxhun.logsu.util.GalleryExporter
 import kotlinx.coroutines.runBlocking
@@ -131,24 +130,87 @@ class OnDeviceHardwareIntegrationTest {
     }
 
     @Test
-    fun offlineSpeechTranscriber_detectsMonoAndStereoSpeakersOnDevice() = runBlocking {
+    fun export16kMonoWavAsVideo_producesPlayableMp4WithRealDuration() = runBlocking {
         val context = appContext()
-        val monoWav = File(context.cacheDir, "stt_mono_${System.currentTimeMillis()}.wav")
-        val stereoWav = File(context.cacheDir, "stt_stereo_${System.currentTimeMillis()}.wav")
+        val wavFile = File(context.cacheDir, "test_16k_mono_${System.currentTimeMillis()}.wav")
+        var exportedName: String? = null
         try {
-            writeSyntheticWav(monoWav, sampleRate = 16000, channels = 1, durationSec = 1, amplitude = 10000)
-            var monoTranscript = ""
-            OfflineSpeechTranscriber.transcribeCall(monoWav) { monoTranscript = it }
-            assertTrue("Mono kayitta [Mikrofon] etiketi olmali: $monoTranscript", monoTranscript.contains("[Mikrofon]"))
-
-            writeSyntheticWav(stereoWav, sampleRate = 16000, channels = 2, durationSec = 1, amplitude = 10000)
-            var stereoTranscript = ""
-            OfflineSpeechTranscriber.transcribeCall(stereoWav) { stereoTranscript = it }
-            assertTrue("Stereo kayitta [Sen] etiketi olmali: $stereoTranscript", stereoTranscript.contains("[Sen]"))
-            assertTrue("Stereo kayitta [Karsi Taraf] etiketi olmali: $stereoTranscript", stereoTranscript.contains("[Karşı Taraf]"))
+            writeSyntheticWav(wavFile, sampleRate = 16000, channels = 1, durationSec = 2, amplitude = 10000)
+            var doneOk = false
+            GalleryExporter.exportAudioAsVideoToGallery(
+                context = context,
+                audioFile = wavFile,
+                title = "16k Mono",
+                subtitle = "Gorev 5"
+            ) { ok, fileName ->
+                doneOk = ok
+                exportedName = fileName
+            }
+            assertTrue("16 kHz mono WAV donusturmesi basarili olmali", doneOk)
+            assertNotNull(exportedName)
+            val uri = findMediaStoreVideoByName(context, exportedName!!)
+            assertNotNull("MediaStore kaydi bulunmali", uri)
+            verifyPlayableVideo(context, uri!!, expectWidth = "768", expectHeight = "1280", expectAudio = true, minDurationMs = 900L)
         } finally {
-            monoWav.delete()
-            stereoWav.delete()
+            exportedName?.let { deleteMediaStoreVideoByName(context, it) }
+            wavFile.delete()
+        }
+    }
+
+    @Test
+    fun export16kStereoWavAsVideo_producesPlayableMp4WithRealDuration() = runBlocking {
+        val context = appContext()
+        val wavFile = File(context.cacheDir, "test_16k_stereo_${System.currentTimeMillis()}.wav")
+        var exportedName: String? = null
+        try {
+            writeSyntheticWav(wavFile, sampleRate = 16000, channels = 2, durationSec = 2, amplitude = 10000)
+            var doneOk = false
+            GalleryExporter.exportAudioAsVideoToGallery(
+                context = context,
+                audioFile = wavFile,
+                title = "16k Stereo",
+                subtitle = "Gorev 5"
+            ) { ok, fileName ->
+                doneOk = ok
+                exportedName = fileName
+            }
+            assertTrue("16 kHz stereo WAV donusturmesi basarili olmali", doneOk)
+            assertNotNull(exportedName)
+            val uri = findMediaStoreVideoByName(context, exportedName!!)
+            assertNotNull("MediaStore kaydi bulunmali", uri)
+            verifyPlayableVideo(context, uri!!, expectWidth = "768", expectHeight = "1280", expectAudio = true, minDurationMs = 900L)
+        } finally {
+            exportedName?.let { deleteMediaStoreVideoByName(context, it) }
+            wavFile.delete()
+        }
+    }
+
+    @Test
+    fun exportOneSecondWavAsVideo_producesAtLeastNineHundredMsDuration() = runBlocking {
+        val context = appContext()
+        val wavFile = File(context.cacheDir, "test_1s_${System.currentTimeMillis()}.wav")
+        var exportedName: String? = null
+        try {
+            writeSyntheticWav(wavFile, sampleRate = 16000, channels = 1, durationSec = 1, amplitude = 10000)
+            var doneOk = false
+            GalleryExporter.exportAudioAsVideoToGallery(
+                context = context,
+                audioFile = wavFile,
+                title = "1sn Kayit",
+                subtitle = "Sure duzeltmesi"
+            ) { ok, fileName ->
+                doneOk = ok
+                exportedName = fileName
+            }
+            assertTrue("1 sn WAV donusturmesi basarili olmali", doneOk)
+            assertNotNull(exportedName)
+            val uri = findMediaStoreVideoByName(context, exportedName!!)
+            assertNotNull("MediaStore kaydi bulunmali", uri)
+            // Eski hatada 1 sn kayit duration=0 uretiyordu; en az 900 ms olmali.
+            verifyPlayableVideo(context, uri!!, expectWidth = "768", expectHeight = "1280", expectAudio = true, minDurationMs = 900L)
+        } finally {
+            exportedName?.let { deleteMediaStoreVideoByName(context, it) }
+            wavFile.delete()
         }
     }
 
@@ -241,7 +303,8 @@ class OnDeviceHardwareIntegrationTest {
         uri: Uri,
         expectWidth: String,
         expectHeight: String,
-        expectAudio: Boolean
+        expectAudio: Boolean,
+        minDurationMs: Long = 1L
     ) {
         val mmr = MediaMetadataRetriever()
         try {
@@ -251,7 +314,7 @@ class OnDeviceHardwareIntegrationTest {
                 assertEquals("yes", mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO))
             }
             val durationMs = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-            assertTrue("Video suresi 0'dan buyuk olmali: $durationMs", durationMs > 0L)
+            assertTrue("Video suresi en az $minDurationMs ms olmali: $durationMs", durationMs >= minDurationMs)
             assertEquals(expectWidth, mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH))
             assertEquals(expectHeight, mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT))
 

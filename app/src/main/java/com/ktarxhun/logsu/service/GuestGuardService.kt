@@ -29,6 +29,7 @@ import com.ktarxhun.logsu.root.AudioCaptureController
 import com.ktarxhun.logsu.root.RootShellManager
 import com.ktarxhun.logsu.root.ScreenRecordController
 import com.ktarxhun.logsu.root.TouchCaptureController
+import com.ktarxhun.logsu.util.StorageGuard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -151,6 +152,7 @@ class GuestGuardService : Service() {
     private var startSessionJob: Job? = null
     private var stopSessionJob: Job? = null
     private var foregroundWatchJob: Job? = null
+    private var storageWatchJob: Job? = null
     private val sessionStarting = AtomicBoolean(false)
     private val isDestroyedFlag = AtomicBoolean(false)
     @Volatile
@@ -334,6 +336,18 @@ class GuestGuardService : Service() {
                         Log.w(TAG, "Emanet oturumu zaten acik (ID=$activeSessionId), yinelenen baslatma yoksayildi")
                         return@withLock
                     }
+                    val guestDir = getGuestRecordingsDir()
+                    // Depolama korumasi: yeterli bos alan yoksa oturum hic baslatilmaz.
+                    if (!StorageGuard.hasEnoughToStart(guestDir)) {
+                        Log.w(
+                            TAG,
+                            "Yetersiz depolama, emanet oturumu baslatilmadi (gereken en az " +
+                                "${StorageGuard.MIN_FREE_BYTES_TO_START / 1_000_000L} MB)"
+                        )
+                        abortSessionStart("Yetersiz depolama alani")
+                        return@withLock
+                    }
+
                     val repository = LogSuApp.instance.repository
 
                     val sessionId = try {
@@ -345,7 +359,6 @@ class GuestGuardService : Service() {
                     }
                     activeSessionId = sessionId
 
-                    val guestDir = getGuestRecordingsDir()
                     val timeStamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date(sessionStartTime))
                     val vFile = File(guestDir, "guest_${sessionId}_${timeStamp}.mp4")
                     val tFile = File(guestDir, "guest_${sessionId}_${timeStamp}.touch")
@@ -365,6 +378,10 @@ class GuestGuardService : Service() {
                     foregroundWatchJob?.cancel()
                     foregroundWatchJob = serviceScope.launch {
                         watchForegroundApps()
+                    }
+                    storageWatchJob?.cancel()
+                    storageWatchJob = serviceScope.launch {
+                        watchStorageUsage(guestDir)
                     }
                     coroutineScope {
                         launch {
@@ -406,6 +423,8 @@ class GuestGuardService : Service() {
 
         foregroundWatchJob?.cancel()
         foregroundWatchJob = null
+        storageWatchJob?.cancel()
+        storageWatchJob = null
         cancelPhotoTasks()
         releaseActiveCamera()
         unregisterScreenReceiver()
@@ -435,6 +454,7 @@ class GuestGuardService : Service() {
     private suspend fun closeSessionResourcesAndRecord() {
         runCatching { touchController.stopCapture() }
             .onFailure { Log.e(TAG, "Dokunma yakalama durdurulamadi", it) }
+        var screenTimeline: List<ScreenRecordController.SegmentSync> = emptyList()
         try {
             coroutineScope {
                 launch {
@@ -442,7 +462,7 @@ class GuestGuardService : Service() {
                         .onFailure { Log.e(TAG, "Ses kaydi durdurulamadi", it) }
                 }
                 launch {
-                    runCatching { screenController.stopRecording() }
+                    runCatching { screenTimeline = screenController.stopRecording() }
                         .onFailure { Log.e(TAG, "Ekran kaydi durdurulamadi", it) }
                 }
             }
@@ -459,6 +479,13 @@ class GuestGuardService : Service() {
         audioFile = null
         val switches = appSwitchCount
         val copies = clipboardCopyCount
+
+        // Dokunma dosyasini video PTS'sine yeniden esle: baslangictaki ~2 sn gecikme ve
+        // ekran-kapali bosluklar sifirlanir. .sync yoksa (native yedek) dosya oldugu gibi kalir.
+        if (tFile != null) {
+            runCatching { remapTouchFileToVideo(tFile, screenTimeline) }
+                .onFailure { Log.w(TAG, "Dokunma yeniden eslemesi basarisiz", it) }
+        }
 
         try {
             if (closingSessionId > 0) {
@@ -519,6 +546,20 @@ class GuestGuardService : Service() {
         val dir = File(filesDir, "guest_recordings")
         if (!dir.exists()) dir.mkdirs()
         return dir
+    }
+
+    /**
+     * Ham (mutlak elapsedRealtime) `.touch` dosyasini segment zaman cizelgesine gore video-goreli
+     * ms'ye yeniden yazar. Zaman cizelgesi bossa dosya degistirilmez.
+     */
+    private fun remapTouchFileToVideo(touchFile: File, timeline: List<ScreenRecordController.SegmentSync>) {
+        if (timeline.isEmpty() || !touchFile.exists()) return
+        val rawLines = runCatching { touchFile.readLines() }.getOrNull() ?: return
+        if (rawLines.isEmpty()) return
+        val mapped = ScreenRecordController.remapTouchLines(rawLines, timeline)
+        val content = if (mapped.isEmpty()) "" else mapped.joinToString("\n") + "\n"
+        runCatching { touchFile.writeText(content) }
+            .onFailure { Log.w(TAG, "Dokunma dosyasi yeniden yazilamadi", it) }
     }
 
     private fun registerScreenReceiver() {
@@ -905,6 +946,26 @@ class GuestGuardService : Service() {
         }
     }
 
+    /**
+     * Depolama korumasi dongusu: [StorageGuard.CHECK_INTERVAL_MS] araliklarla bos alan, oturum boyutu
+     * ve sure sinirlarini denetler. Sinir asilirsa (koruma modu acik unutulmus olabilir) oturumu
+     * temiz sekilde durdurur.
+     */
+    private suspend fun watchStorageUsage(guestDir: File) {
+        while (serviceScope.isActive && _isSessionActiveFlow.value) {
+            delay(StorageGuard.CHECK_INTERVAL_MS)
+            if (!_isSessionActiveFlow.value) break
+            val reason = runCatching {
+                StorageGuard.evaluateStopForDir(guestDir, sessionStartTime, System.currentTimeMillis())
+            }.getOrNull()
+            if (reason != null) {
+                Log.w(TAG, "Depolama korumasi tetiklendi ($reason), emanet oturumu durduruluyor")
+                stopGuestSession()
+                break
+            }
+        }
+    }
+
     private fun resolveAppLabel(pkg: String): String {
         return try {
             val info = packageManager.getApplicationInfo(pkg, 0)
@@ -921,6 +982,8 @@ class GuestGuardService : Service() {
         }
         foregroundWatchJob?.cancel()
         foregroundWatchJob = null
+        storageWatchJob?.cancel()
+        storageWatchJob = null
         cancelPhotoTasks()
         releaseActiveCamera()
         unregisterScreenReceiver()

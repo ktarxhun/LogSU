@@ -24,6 +24,10 @@ private const val GSM_PRIMARY_PROBE_MS = 3000L
 private const val FALLBACK_PROBE_MS = 1200L
 private const val MAX_CONSECUTIVE_READ_ERRORS = 5
 
+/** Kayit sirasinda alt sinirin altina inilince ( or. <200 MB) temiz durma esigi. */
+private const val MIN_FREE_BYTES = 200L * 1024 * 1024
+private const val STORAGE_CHECK_INTERVAL_MS = 15_000L
+
 /** Stop dosyasi gorulunce ya da SIGTERM alininca dongunun kirilmasi icin ortak bayrak. */
 private val stopRequested = AtomicBoolean(false)
 
@@ -44,9 +48,13 @@ object RootAudioRecorder {
     private data class OpenedRecord(
         val record: AudioRecord,
         val sampleRate: Int,
+        val channels: Int,
         val initialSamples: ShortArray,
         val initialCount: Int
     )
+
+    /** Denenecek kaynak + kanal kombinasyonu (GSM'de once stereo, sonra mono yedekler). */
+    private data class SourceConfig(val source: Int, val channelMask: Int, val channels: Int)
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -87,12 +95,12 @@ object RootAudioRecorder {
                 }
             }
 
-            val candidateSources = sourcesForMode(mode)
+            val candidateConfigs = configsForMode(mode)
             val candidateRates = sampleRatesForMode(mode)
             val sampleBuffer = ShortArray(READ_BUFFER_SAMPLES)
             val byteBuffer = ByteArray(READ_BUFFER_SAMPLES * 2)
 
-            val opened = openProducingRecord(candidateSources, candidateRates, sampleBuffer, stopFile, parentPid)
+            val opened = openProducingRecord(candidateConfigs, candidateRates, sampleBuffer, stopFile, parentPid)
             if (opened == null) {
                 if (!stopRequested.get() && !stopFile.exists()) {
                     System.err.println("$FATAL_PREFIX Hicbir ses kaynagi veri uretemedi (mode=$mode)")
@@ -100,8 +108,10 @@ object RootAudioRecorder {
                 }
             } else {
                 val source = opened.record
+                val channels = opened.channels
                 finalizer.record = source
                 finalizer.sampleRate = opened.sampleRate
+                finalizer.channels = channels
 
                 val out = FileOutputStream(outputFile)
                 finalizer.fos = out
@@ -113,7 +123,7 @@ object RootAudioRecorder {
 
                 // Ilk dogrulanmis PCM blogunu hemen diske yaz ve flush et; uygulama sureci >44 bayti aninda gorur.
                 if (opened.initialCount > 0) {
-                    writeSamples(out, opened.initialSamples, opened.initialCount, byteBuffer)
+                    writeSamples(out, opened.initialSamples, alignToFrame(opened.initialCount, channels), byteBuffer)
                     out.flush()
                 }
 
@@ -122,12 +132,28 @@ object RootAudioRecorder {
                 var loggedWaiting = false
                 var consecutiveEmptyReads = 0
                 var consecutiveErrors = 0
+                var lastStorageCheck = SystemClock.elapsedRealtime()
 
                 while (!stopRequested.get()) {
                     if (stopFile.exists()) break
                     if (parentPid > 0 && !File("/proc/$parentPid").exists()) {
                         System.out.println("Ust surec kapandi, kayit sonlandiriliyor")
                         break
+                    }
+
+                    // Depolama korumasi: bos alan alt sinirin altina inince temiz dur.
+                    val nowStorage = SystemClock.elapsedRealtime()
+                    if (nowStorage - lastStorageCheck >= STORAGE_CHECK_INTERVAL_MS) {
+                        lastStorageCheck = nowStorage
+                        val free = try {
+                            outputFile.usableSpace
+                        } catch (_: Throwable) {
+                            Long.MAX_VALUE
+                        }
+                        if (free in 1 until MIN_FREE_BYTES) {
+                            System.out.println("Depolama alt sinirin altinda ($free bayt), kayit temiz durduruluyor")
+                            break
+                        }
                     }
 
                     val read = try {
@@ -141,7 +167,7 @@ object RootAudioRecorder {
                         loggedWaiting = false
                         consecutiveEmptyReads = 0
                         consecutiveErrors = 0
-                        writeSamples(out, sampleBuffer, read, byteBuffer)
+                        writeSamples(out, sampleBuffer, alignToFrame(read, channels), byteBuffer)
                     } else if (read < 0) {
                         if (stopRequested.get()) break
                         // DEAD_OBJECT (-6) veya tekrarlayan HAL hatasinda audioserver'i zorlamadan temiz cik.
@@ -189,6 +215,12 @@ object RootAudioRecorder {
         exitProcess(exitCode)
     }
 
+    /** Stereo akista cerceve (L+R) butunlugunu korumak icin ornek sayisini kanal katina indirger. */
+    private fun alignToFrame(count: Int, channels: Int): Int {
+        if (count <= 0) return 0
+        return if (channels == 2) count and 1.inv() else count
+    }
+
     private fun writeSamples(
         out: FileOutputStream,
         samples: ShortArray,
@@ -205,23 +237,27 @@ object RootAudioRecorder {
 
     /**
      * Qualcomm Audio HAL / audioserver kararligi icin yalnizca guvenli kaynak kombinasyonlari denenir:
-     * - gsm: VOICE_CALL (hat sesi) -> MIC (yedek). VOICE_COMMUNICATION/DOWNLINK/UPLINK acilmaz.
-     * - voip: MIC -> VOICE_COMMUNICATION (WhatsApp mikrofonunu calma riskini azaltmak icin MIC onde).
-     * - ambient: MIC -> VOICE_RECOGNITION -> DEFAULT.
+     * - gsm: once VOICE_CALL STEREO (uplink=sol, downlink=sag ayrimi), basarisizsa VOICE_CALL mono -> MIC mono.
+     *   VOICE_COMMUNICATION/DOWNLINK/UPLINK acilmaz.
+     * - voip: MIC -> VOICE_COMMUNICATION mono (WhatsApp mikrofonunu calma riskini azaltmak icin MIC onde).
+     * - ambient: MIC -> VOICE_RECOGNITION -> DEFAULT mono.
+     * Redmi Note 9 Pro (`miatoll`/atoll) audio_policy_configuration.xml voice_rx kaydinda
+     * AUDIO_CHANNEL_IN_STEREO destekli oldugu cihazdan dogrulandi.
      */
-    private fun sourcesForMode(mode: String): IntArray = when (mode) {
-        "voip" -> intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION
+    private fun configsForMode(mode: String): List<SourceConfig> = when (mode) {
+        "voip" -> listOf(
+            SourceConfig(MediaRecorder.AudioSource.MIC, AudioFormat.CHANNEL_IN_MONO, 1),
+            SourceConfig(MediaRecorder.AudioSource.VOICE_COMMUNICATION, AudioFormat.CHANNEL_IN_MONO, 1)
         )
-        "ambient" -> intArrayOf(
-            MediaRecorder.AudioSource.MIC,
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.DEFAULT
+        "ambient" -> listOf(
+            SourceConfig(MediaRecorder.AudioSource.MIC, AudioFormat.CHANNEL_IN_MONO, 1),
+            SourceConfig(MediaRecorder.AudioSource.VOICE_RECOGNITION, AudioFormat.CHANNEL_IN_MONO, 1),
+            SourceConfig(MediaRecorder.AudioSource.DEFAULT, AudioFormat.CHANNEL_IN_MONO, 1)
         )
-        else -> intArrayOf(
-            MediaRecorder.AudioSource.VOICE_CALL,
-            MediaRecorder.AudioSource.MIC
+        else -> listOf(
+            SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, AudioFormat.CHANNEL_IN_STEREO, 2),
+            SourceConfig(MediaRecorder.AudioSource.VOICE_CALL, AudioFormat.CHANNEL_IN_MONO, 1),
+            SourceConfig(MediaRecorder.AudioSource.MIC, AudioFormat.CHANNEL_IN_MONO, 1)
         )
     }
 
@@ -237,25 +273,28 @@ object RootAudioRecorder {
 
     @SuppressLint("MissingPermission")
     private fun openProducingRecord(
-        sources: IntArray,
+        configs: List<SourceConfig>,
         sampleRates: IntArray,
         probeBuffer: ShortArray,
         stopFile: File,
         parentPid: Int
     ): OpenedRecord? {
-        for ((index, source) in sources.withIndex()) {
+        for (config in configs) {
             if (stopRequested.get() || stopFile.exists()) return null
             if (parentPid > 0 && !File("/proc/$parentPid").exists()) return null
 
+            val source = config.source
+            val channelMask = config.channelMask
+            val channels = config.channels
             var candidate: AudioRecord? = null
             var chosenRate = DEFAULT_SAMPLE_RATE
             try {
                 for (rate in sampleRates) {
-                    val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AUDIO_FORMAT)
+                    val minBuf = AudioRecord.getMinBufferSize(rate, channelMask, AUDIO_FORMAT)
                     if (minBuf <= 0) continue
                     val bufSize = minBuf.coerceAtLeast(4096) * 2
                     val attempt = try {
-                        AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO, AUDIO_FORMAT, bufSize)
+                        AudioRecord(source, rate, channelMask, AUDIO_FORMAT, bufSize)
                     } catch (_: Throwable) {
                         null
                     }
@@ -276,7 +315,7 @@ object RootAudioRecorder {
                     continue
                 }
 
-                val probeBudgetMs = if (index == 0 && source == MediaRecorder.AudioSource.VOICE_CALL) {
+                val probeBudgetMs = if (source == MediaRecorder.AudioSource.VOICE_CALL) {
                     GSM_PRIMARY_PROBE_MS
                 } else {
                     FALLBACK_PROBE_MS
@@ -296,23 +335,24 @@ object RootAudioRecorder {
                         AudioRecord.ERROR_DEAD_OBJECT
                     }
                     if (read > 0) {
-                        System.out.println("Ses kaynagi dogrulandi: source=$source, rate=$chosenRate (ilk okuma=$read)")
-                        return OpenedRecord(candidate, chosenRate, probeBuffer.copyOf(read), read)
+                        val aligned = alignToFrame(read, channels)
+                        System.out.println("Ses kaynagi dogrulandi: source=$source, kanal=$channels, rate=$chosenRate (ilk okuma=$read)")
+                        return OpenedRecord(candidate, chosenRate, channels, probeBuffer.copyOf(aligned), aligned)
                     } else if (read < 0) {
                         errorCount++
                         if (read == AudioRecord.ERROR_DEAD_OBJECT || errorCount >= MAX_CONSECUTIVE_READ_ERRORS) {
-                            System.out.println("Kaynak $source okuma hatasi verdi (read=$read), sonraki deneniyor")
+                            System.out.println("Kaynak $source (kanal=$channels) okuma hatasi verdi (read=$read), sonraki deneniyor")
                             break
                         }
                     }
                     Thread.sleep(EMPTY_READ_SLEEP_MS)
                 }
 
-                System.out.println("Kaynak $source yoklama suresinde veri uretmedi, sonraki deneniyor")
+                System.out.println("Kaynak $source (kanal=$channels) yoklama suresinde veri uretmedi, sonraki deneniyor")
                 runCatching { candidate.stop() }
                 runCatching { candidate.release() }
             } catch (t: Throwable) {
-                System.out.println("Kaynak $source acilamadi: ${t.message}")
+                System.out.println("Kaynak $source (kanal=$channels) acilamadi: ${t.message}")
                 runCatching { candidate?.stop() }
                 runCatching { candidate?.release() }
             }
@@ -355,6 +395,9 @@ object RootAudioRecorder {
         var sampleRate: Int = DEFAULT_SAMPLE_RATE
 
         @Volatile
+        var channels: Int = 1
+
+        @Volatile
         var headerFailed = false
 
         private val done = AtomicBoolean(false)
@@ -383,7 +426,7 @@ object RootAudioRecorder {
             } catch (_: Throwable) {
             }
             try {
-                updateWavHeader(outputFile, sampleRate)
+                updateWavHeader(outputFile, sampleRate, channels)
             } catch (t: Throwable) {
                 headerFailed = true
                 t.printStackTrace(System.err)
@@ -402,10 +445,10 @@ object RootAudioRecorder {
     }
 }
 
-private fun updateWavHeader(wavFile: File, sampleRate: Int) {
+private fun updateWavHeader(wavFile: File, sampleRate: Int, channelCount: Int) {
     if (!wavFile.exists() || wavFile.length() < 44) return
 
-    val channels = 1
+    val channels = channelCount.coerceIn(1, 2)
     val safeRate = sampleRate.coerceAtLeast(8000)
     val totalAudioLen = wavFile.length() - 44
     val totalDataLen = totalAudioLen + 36

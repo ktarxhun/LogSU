@@ -8,9 +8,14 @@ import androidx.media3.common.util.UnstableApi
 import java.nio.ByteBuffer
 
 /**
- * Stereo PCM16 akışında Sol (Mikrofon) ve Sağ (Arayan / Dahili Ses) kanallarını
- * bağımsız olarak açıp kapatabilen ve isteğe bağlı %150 ses artırma uygulayan AudioProcessor.
- * Yalnızca tek bir kanal seçiliyse o kanalı hem sol hem sağ çıkışa vererek tam ses seviyesi sağlar.
+ * Stereo PCM16 akışında Sol (Sen / Mikrofon) ve Sağ (Karşı Taraf / Dahili Ses) kanallarını
+ * bağımsız olarak açıp kapatabilen ve kanal başına ses seviyesi (gain) uygulayan AudioProcessor.
+ * Yalnızca tek bir kanal seçiliyse o kanalı hem sol hem sağ çıkışa vererek mono hoparlörde ve
+ * kulaklıkta tam ses sağlar. Mono eski kayıtlarda tek kanal sol (Sen) kabul edilir.
+ *
+ * `leftGain` / `rightGain` arayüzden gelen 0f..1.5f aralığında kanal sesidir (varsayılan 1.0).
+ * Geriye dönük `boostEnabled` (eski %150 artırma) gain ile çarpımsal olarak katmanlanır; bu sayede
+ * mevcut birim testleri (varsayılan gain 1.0 ile) aynen korunur.
  */
 @OptIn(UnstableApi::class)
 class StereoChannelControlAudioProcessor : BaseAudioProcessor() {
@@ -23,6 +28,14 @@ class StereoChannelControlAudioProcessor : BaseAudioProcessor() {
 
     @Volatile
     var boostEnabled: Boolean = false
+
+    /** Sol (Sen) kanal sesi: 0f (sessiz) .. 1.5f (artirilmis). */
+    @Volatile
+    var leftGain: Float = 1.0f
+
+    /** Sag (Karsi Taraf) kanal sesi: 0f (sessiz) .. 1.5f (artirilmis). */
+    @Volatile
+    var rightGain: Float = 1.0f
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
         if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
@@ -38,7 +51,9 @@ class StereoChannelControlAudioProcessor : BaseAudioProcessor() {
         if (remaining == 0) return
 
         val channels = inputAudioFormat.channelCount
-        val gain = if (boostEnabled) 1.5f else 1.0f
+        val boostGain = if (boostEnabled) 1.5f else 1.0f
+        val effL = boostGain * leftGain.coerceIn(0f, 1.5f)
+        val effR = boostGain * rightGain.coerceIn(0f, 1.5f)
         val lOn = leftEnabled
         val rOn = rightEnabled
 
@@ -50,7 +65,7 @@ class StereoChannelControlAudioProcessor : BaseAudioProcessor() {
                 if (!lOn) {
                     outBuffer.putShort(0.toShort())
                 } else {
-                    val sample = raw.toFloat() * gain
+                    val sample = raw.toFloat() * effL
                     outBuffer.putShort(sample.toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort())
                 }
             }
@@ -63,16 +78,16 @@ class StereoChannelControlAudioProcessor : BaseAudioProcessor() {
                 val outR: Float
                 when {
                     lOn && rOn -> {
-                        outL = rawL * gain
-                        outR = rawR * gain
+                        outL = rawL * effL
+                        outR = rawR * effR
                     }
                     lOn && !rOn -> {
-                        val s = rawL * gain
+                        val s = rawL * effL
                         outL = s
                         outR = s
                     }
                     !lOn && rOn -> {
-                        val s = rawR * gain
+                        val s = rawR * effR
                         outL = s
                         outR = s
                     }

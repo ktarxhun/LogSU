@@ -11,7 +11,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ktarxhun.logsu.LogSuApp
 import com.ktarxhun.logsu.ui.theme.*
+import com.ktarxhun.logsu.util.StorageGuard
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun SettingsDialog(
@@ -59,7 +61,7 @@ fun SettingsDialog(
                     Text("Otomatik Temizlik Politikası:", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     Text("• Rehberde kayıtlı aramalar: 3 gün sonra silinir", color = TextSecondary, fontSize = 12.sp)
                     Text("• Yabancı / tanınmayan numaralar: 7 gün sonra silinir", color = TextSecondary, fontSize = 12.sp)
-                    Text("• Delil kilidi olan aramalar & Ortam ses kayıtları: Otomatik silinmez", color = AccentOrange, fontSize = 12.sp)
+                    Text("• Delil kilidi olan aramalar: Otomatik silinmez", color = AccentOrange, fontSize = 12.sp)
                 }
 
                 HorizontalDivider(color = BorderColor)
@@ -67,6 +69,36 @@ fun SettingsDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("Emanet Modu Kamera Güvenliği:", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
                     Text("Kullanıcının kendi yüzünü çekmemek için ilk 20 saniye veya ilk ekran açılışına kadar bekleme payı (grace period) aktiftir.", color = TextSecondary, fontSize = 12.sp)
+                }
+
+                HorizontalDivider(color = BorderColor)
+
+                val freeBytes = remember { StorageGuard.usableSpaceBytes(LogSuApp.instance.filesDir) }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Depolama Koruması (Emanet Modu):", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Mevcut boş alan:", color = TextSecondary, fontSize = 12.sp)
+                        Text(
+                            text = formatStorageBytes(freeBytes),
+                            color = if (freeBytes < StorageGuard.MIN_FREE_BYTES_TO_START) AccentRed else AccentGreen,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                    Text(
+                        "• Emanet modu için en az ${formatStorageBytes(StorageGuard.MIN_FREE_BYTES_TO_START)} boş alan gerekir",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    Text(
+                        "• Açık unutulursa: boş alan ${formatStorageBytes(StorageGuard.MIN_FREE_BYTES_RUNTIME)} altına inince, oturum ${formatStorageBytes(StorageGuard.MAX_SESSION_BYTES)} boyutu veya ${StorageGuard.MAX_SESSION_DURATION_MS / 3_600_000L} saati aşınca otomatik durur",
+                        color = AccentOrange,
+                        fontSize = 12.sp
+                    )
                 }
 
                 Button(
@@ -105,4 +137,12 @@ fun SettingsDialog(
         },
         containerColor = DarkSurface
     )
+}
+
+private fun formatStorageBytes(bytes: Long): String {
+    return when {
+        bytes >= 1_000_000_000L -> String.format(Locale.US, "%.1f GB", bytes / 1_000_000_000.0)
+        bytes >= 1_000_000L -> String.format(Locale.US, "%.0f MB", bytes / 1_000_000.0)
+        else -> "$bytes B"
+    }
 }

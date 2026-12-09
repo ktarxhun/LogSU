@@ -1,11 +1,9 @@
 package com.ktarxhun.logsu.service
 
-import android.Manifest
 import android.app.Notification
 import android.app.Service
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.database.Cursor
 import android.net.Uri
@@ -18,13 +16,11 @@ import android.provider.ContactsContract
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
-import androidx.core.content.ContextCompat
 import com.ktarxhun.logsu.LogSuApp
 import com.ktarxhun.logsu.data.model.CallRecord
 import com.ktarxhun.logsu.data.model.CallType
 import com.ktarxhun.logsu.root.AudioCaptureController
 import com.ktarxhun.logsu.root.RootShellManager
-import com.ktarxhun.logsu.stt.OfflineSpeechTranscriber
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -32,8 +28,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -51,8 +45,6 @@ class CallMonitorService : Service() {
         private const val TAG = "CallMonitorService"
         const val ACTION_START_CALL = "com.ktarxhun.logsu.ACTION_START_CALL"
         const val ACTION_STOP_CALL = "com.ktarxhun.logsu.ACTION_STOP_CALL"
-        const val ACTION_START_AMBIENT = "com.ktarxhun.logsu.ACTION_START_AMBIENT"
-        const val ACTION_STOP_AMBIENT = "com.ktarxhun.logsu.ACTION_STOP_AMBIENT"
 
         const val EXTRA_PHONE_NUMBER = "extra_phone_number"
         const val EXTRA_CALL_TYPE = "extra_call_type"
@@ -63,9 +55,6 @@ class CallMonitorService : Service() {
         private const val CALL_LOG_MATCH_WINDOW_MS = 120_000L
 
         private val rootFallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-        private val _isAmbientRecordingFlow = MutableStateFlow(false)
-        val isAmbientRecordingFlow = _isAmbientRecordingFlow.asStateFlow()
 
         @Volatile
         var isCallRecordingActive: Boolean = false
@@ -150,55 +139,6 @@ class CallMonitorService : Service() {
             RootShellManager.execute(cmd)
         }
 
-        fun toggleAmbientRecording(context: Context) {
-            if (_isAmbientRecordingFlow.value) {
-                stopAmbientRecording(context)
-            } else {
-                startAmbientRecording(context)
-            }
-        }
-
-        fun startAmbientRecording(context: Context): Boolean {
-            val appCtx = context.applicationContext
-            if (isCallRecordingActive) {
-                showMainToast(appCtx, "Aktif arama kaydı sürerken ortam ses kaydı başlatılamaz.")
-                _isAmbientRecordingFlow.value = false
-                return false
-            }
-            if (ContextCompat.checkSelfPermission(appCtx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                showMainToast(appCtx, "Mikrofon izni verilmediği için ses kaydı başlatılamadı.")
-                _isAmbientRecordingFlow.value = false
-                return false
-            }
-            _isAmbientRecordingFlow.value = true
-            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
-                action = ACTION_START_AMBIENT
-            }
-            return try {
-                appCtx.startForegroundService(intent)
-                true
-            } catch (e: Exception) {
-                Log.e(TAG, "Ortam ses kaydi servisi baslatilamadi", e)
-                _isAmbientRecordingFlow.value = false
-                showMainToast(appCtx, "Ses kaydı başlatılamadı: ${e.message ?: "servis hatası"}")
-                false
-            }
-        }
-
-        fun stopAmbientRecording(context: Context) {
-            _isAmbientRecordingFlow.value = false
-            if (instance == null) return
-            val appCtx = context.applicationContext
-            val intent = Intent(appCtx, CallMonitorService::class.java).apply {
-                action = ACTION_STOP_AMBIENT
-            }
-            try {
-                appCtx.startService(intent)
-            } catch (e: Exception) {
-                Log.w(TAG, "Ortam ses kaydi durdurma istegi gonderilemedi", e)
-            }
-        }
-
         private fun showMainToast(context: Context, message: String) {
             Handler(Looper.getMainLooper()).post {
                 Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -253,17 +193,6 @@ class CallMonitorService : Service() {
                     stopSelfIfIdle()
                 }
             }
-            ACTION_START_AMBIENT -> {
-                handleStartAmbient()
-            }
-            ACTION_STOP_AMBIENT -> {
-                if (isRecording && currentCallType == CallType.AMBIENT_RECORDING) {
-                    stopRecordingSession()
-                } else if (!isRecording) {
-                    _isAmbientRecordingFlow.value = false
-                    stopSelfIfIdle()
-                }
-            }
             else -> {
                 if (!isRecording) {
                     stopSelfIfIdle()
@@ -286,39 +215,7 @@ class CallMonitorService : Service() {
             return
         }
 
-        // Ortam ses kaydi surerken gelen arama varsa once ortam kaydini kaydedip kapat, sonra aramayi baslat.
-        if (isRecording && currentCallType == CallType.AMBIENT_RECORDING) {
-            if (!ensureForeground(callType)) return
-            val previous = detachActiveSession()
-            audioController.requestStop()
-            val prevStartJob = activeStartJob
-            // Yeni arama oturumunu hemen kaydet ki gecis sirasindaki ikinci OFFHOOK/IDLE yayini yarismasin.
-            val nextSession = allocateSession(phoneNumber, callType)
-            activeStartJob = serviceScope.launch {
-                prevStartJob?.join()
-                if (previous != null) {
-                    finalizeStoppedSession(previous, "Ortam Ses Kaydı", System.currentTimeMillis(), shutdownWhenDone = false)
-                }
-                runSessionStart(nextSession)
-            }
-            return
-        }
-
         startRecordingSessionInternal(phoneNumber, callType, foregroundReady = false)
-    }
-
-    private fun handleStartAmbient() {
-        if (isRecording) {
-            if (currentCallType != CallType.AMBIENT_RECORDING) {
-                if (!isForegroundStarted) ensureForeground(currentCallType)
-                _isAmbientRecordingFlow.value = false
-                showMainToast(applicationContext, "Aktif arama kaydı sürerken ortam ses kaydı başlatılamaz.")
-            } else if (!isForegroundStarted) {
-                ensureForeground(CallType.AMBIENT_RECORDING)
-            }
-            return
-        }
-        startRecordingSessionInternal("Ortam Ses Kaydı", CallType.AMBIENT_RECORDING, foregroundReady = false)
     }
 
     private fun ensureForeground(callType: CallType): Boolean {
@@ -464,7 +361,6 @@ class CallMonitorService : Service() {
     }
 
     private fun syncStaticFlags(activeType: CallType?) {
-        _isAmbientRecordingFlow.value = activeType == CallType.AMBIENT_RECORDING
         isCallRecordingActive = activeType != null && activeType != CallType.AMBIENT_RECORDING
         isVoipRecordingActive = activeType == CallType.WHATSAPP_CALL
     }
@@ -565,12 +461,6 @@ class CallMonitorService : Service() {
 
         if (recordId != null) {
             Log.i(TAG, "Ses kaydi veritabanina eklendi, ID: $recordId (${durationSec}s)")
-            val transcriptText = runCatching {
-                OfflineSpeechTranscriber.transcribeCallSuspend(capturedFile)
-            }.getOrDefault("")
-            if (transcriptText.isNotBlank()) {
-                runCatching { LogSuApp.instance.repository.updateTranscript(recordId, transcriptText) }
-            }
         }
 
         if (shutdownWhenDone) {
