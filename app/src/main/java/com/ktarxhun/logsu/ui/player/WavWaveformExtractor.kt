@@ -21,7 +21,14 @@ object WavWaveformExtractor {
         /** Sol (Sen) kanal zarfi, 0f..1f, boyut = bucketCount. */
         val left: FloatArray,
         /** Sag (Karsi Taraf) kanal zarfi; mono kayitta null. */
-        val right: FloatArray?
+        val right: FloatArray?,
+        /**
+         * Stereo (2 kanal) olmasina ragmen iki kanal orneklerinin birebir ayni olmasi (dual-mono).
+         * Bazi cihazlarda ( or. Qualcomm HAL) VOICE_CALL stereo acilir ama iki kanala ayni karisik
+         * ses verilir; taraflar ayrismaz. Bu durumda oynatici yaniltici "Sen/Karsi Taraf" ayrimi
+         * yerine tek ses kutusu gosterir. Mono kayitta anlamsizdir (daima false).
+         */
+        val channelsIdentical: Boolean = false
     )
 
     /**
@@ -40,6 +47,8 @@ object WavWaveformExtractor {
 
         val left = FloatArray(buckets)
         val right = if (channels == 2) FloatArray(buckets) else null
+        // Stereo basla true; iki kanal arasinda tek bir fark gorulurse false'a duser (dual-mono tespiti).
+        var channelsIdentical = channels == 2
 
         return try {
             FileInputStream(file).use { fis ->
@@ -64,6 +73,7 @@ object WavWaveformExtractor {
                             val r = ((buffer[base + 2].toInt() and 0xFF) or (buffer[base + 3].toInt() shl 8))
                             val absR = abs(r)
                             if (absR > peakR) peakR = absR
+                            if (channelsIdentical && l != r) channelsIdentical = false
                         }
 
                         frameIndex++
@@ -84,7 +94,7 @@ object WavWaveformExtractor {
                     right?.set(currentBucket, (peakR / 32768f).coerceIn(0f, 1f))
                 }
             }
-            Waveform(channels, left, right)
+            Waveform(channels, left, right, channelsIdentical)
         } catch (e: Exception) {
             Log.e(TAG, "Dalga formu cikarilamadi", e)
             null

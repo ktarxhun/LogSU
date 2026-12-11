@@ -646,7 +646,10 @@ fun CallAudioPlayerScreen(
             Spacer(modifier = Modifier.height(14.dp))
 
             val wf = waveform
-            if (!isAmbient && audioChannels >= 2) {
+            // Bu cihaz iki tarafi ayiramayip ayni sesi iki kanala kopyaladiysa (dual-mono),
+            // yaniltici "Sen/Karsi Taraf" ayrimi yerine tek ses kutusu goster.
+            val isDualMono = wf?.channelsIdentical == true
+            if (!isAmbient && audioChannels >= 2 && !isDualMono) {
                 // Stereo kayit: iki ayri dalga kutusu (Sen = Mikrofon, Karsi Taraf = kisi/numara).
                 WaveformChannelCard(
                     label = "Sen",
@@ -692,11 +695,16 @@ fun CallAudioPlayerScreen(
                     onExport = { exportSide(GalleryExporter.ExportChannel.RIGHT_ONLY) }
                 )
             } else {
-                // Mono eski kayit veya ses kaydi: tek dalga kutusu (geriye donuk uyum).
+                // Mono eski kayit, ses kaydi veya dual-mono (ayrismamis) stereo: tek dalga kutusu.
                 val singleLabel = if (isAmbient) "Kayıt" else (record?.contactName ?: record?.phoneNumber ?: "Ses")
+                val singleSublabel = if (!isAmbient && audioChannels >= 2 && isDualMono) {
+                    "Tek ses (bu cihaz iki tarafı ayıramadı)"
+                } else {
+                    null
+                }
                 WaveformChannelCard(
                     label = singleLabel,
-                    sublabel = null,
+                    sublabel = singleSublabel,
                     accent = AccentPrimary,
                     envelope = wf?.left,
                     enabled = micEnabled,
