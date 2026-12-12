@@ -11,6 +11,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ktarxhun.logsu.LogSuApp
 import com.ktarxhun.logsu.ui.theme.*
+import com.ktarxhun.logsu.util.AppSettings
 import com.ktarxhun.logsu.util.StorageGuard
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -24,6 +25,9 @@ fun SettingsDialog(
     val scope = rememberCoroutineScope()
     var purgeStatus by remember { mutableStateOf<String?>(null) }
     var isPurging by remember { mutableStateOf(false) }
+    var onlyHiddenNumbers by remember {
+        mutableStateOf(AppSettings.isOnlyHiddenNumbers(LogSuApp.instance))
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -53,6 +57,36 @@ fun SettingsDialog(
                     ) {
                         Text("Root İzni İste", fontSize = 12.sp)
                     }
+                }
+
+                HorizontalDivider(color = BorderColor)
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Sadece gizli numaraları kaydet",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = onlyHiddenNumbers,
+                            onCheckedChange = {
+                                onlyHiddenNumbers = it
+                                AppSettings.setOnlyHiddenNumbers(LogSuApp.instance, it)
+                            }
+                        )
+                    }
+                    Text(
+                        "Açıkken yalnızca numarası gizli (çekilmeyen) GSM aramaları saklanır; numarası görünen aramalar kaydedilmez. WhatsApp aramaları etkilenmez.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
                 }
 
                 HorizontalDivider(color = BorderColor)

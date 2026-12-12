@@ -21,6 +21,7 @@ import com.ktarxhun.logsu.data.model.CallRecord
 import com.ktarxhun.logsu.data.model.CallType
 import com.ktarxhun.logsu.root.AudioCaptureController
 import com.ktarxhun.logsu.root.RootShellManager
+import com.ktarxhun.logsu.util.AppSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -437,6 +438,19 @@ class CallMonitorService : Service() {
             }
         }
         val isContact = capturedType != CallType.AMBIENT_RECORDING && !finalContactName.isNullOrBlank()
+
+        // "Sadece gizli numaralari kaydet": yalnizca GSM aramalarina uygulanir. Numara cozumlendikten
+        // sonra gizli degilse (gorunen numara) kayit tutulmaz, dosya silinir. WhatsApp/Emanet etkilenmez.
+        val isGsmCall = capturedType == CallType.INCOMING_GSM || capturedType == CallType.OUTGOING_GSM
+        if (isGsmCall &&
+            AppSettings.isOnlyHiddenNumbers(applicationContext) &&
+            !AppSettings.isHiddenNumber(finalNumber)
+        ) {
+            Log.i(TAG, "Sadece gizli numara modu aktif: numarali arama elendi (sure=${durationSec}s)")
+            runCatching { capturedFile.delete() }
+            if (shutdownWhenDone) shutdownIfIdle("gizli-numara filtresi")
+            return
+        }
 
         val record = CallRecord(
             phoneNumber = finalNumber,
