@@ -39,4 +39,14 @@ object FormatUtils {
         val totalSec = (ms / 1000L).coerceAtLeast(0L)
         return formatDurationSeconds(totalSec)
     }
+
+    fun formatStorageBytes(bytes: Long): String {
+        val safe = bytes.coerceAtLeast(0L)
+        return when {
+            safe >= 1_000_000_000L -> String.format(Locale.US, "%.1f GB", safe / 1_000_000_000.0)
+            safe >= 1_000_000L -> String.format(Locale.US, "%.0f MB", safe / 1_000_000.0)
+            safe >= 1_000L -> String.format(Locale.US, "%.0f KB", safe / 1_000.0)
+            else -> "$safe B"
+        }
+    }
 }

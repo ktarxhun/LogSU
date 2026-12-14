@@ -27,7 +27,10 @@ import com.ktarxhun.logsu.ui.components.ConfirmDeleteDialog
 import com.ktarxhun.logsu.ui.player.LogSuPlayerActivity
 import com.ktarxhun.logsu.ui.theme.*
 import com.ktarxhun.logsu.util.GalleryExporter
+import com.ktarxhun.logsu.util.StorageGuard
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -40,7 +43,14 @@ fun GuestSessionsTab(
     val isGuardActive by GuestGuardService.isSessionActiveFlow.collectAsState()
     var sessionToDelete by remember { mutableStateOf<GuestSession?>(null) }
     var exportingSessionId by remember { mutableStateOf<Long?>(null) }
+    var guestStorageBytes by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(sessions, isGuardActive) {
+        guestStorageBytes = withContext(Dispatchers.IO) {
+            StorageGuard.guestRecordsSizeBytes(context.filesDir)
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Card(
@@ -85,13 +95,26 @@ fun GuestSessionsTab(
             }
         }
 
-        Text(
-            text = "Kayıtlı Oturumlar (${sessions.size})",
-            color = TextSecondary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Kayıtlı Oturumlar (${sessions.size})",
+                color = TextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = guestStorageBytes?.let { "Toplam: ${FormatUtils.formatStorageBytes(it)}" } ?: "Hesaplanıyor...",
+                color = AccentSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
 
         if (sessions.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

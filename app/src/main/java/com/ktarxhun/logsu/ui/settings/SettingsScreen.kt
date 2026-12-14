@@ -1,7 +1,9 @@
 package com.ktarxhun.logsu.ui.settings
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -10,11 +12,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ktarxhun.logsu.LogSuApp
+import com.ktarxhun.logsu.ui.FormatUtils
 import com.ktarxhun.logsu.ui.theme.*
 import com.ktarxhun.logsu.util.AppSettings
 import com.ktarxhun.logsu.util.StorageGuard
+import com.ktarxhun.logsu.util.StorageUsageBreakdown
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import java.util.Locale
+import kotlinx.coroutines.withContext
 
 @Composable
 fun SettingsDialog(
@@ -28,12 +33,27 @@ fun SettingsDialog(
     var onlyHiddenNumbers by remember {
         mutableStateOf(AppSettings.isOnlyHiddenNumbers(LogSuApp.instance))
     }
+    var storageRefreshKey by remember { mutableIntStateOf(0) }
+    var freeBytes by remember { mutableStateOf<Long?>(null) }
+    var storageUsage by remember { mutableStateOf<StorageUsageBreakdown?>(null) }
+
+    LaunchedEffect(storageRefreshKey) {
+        val (free, usage) = withContext(Dispatchers.IO) {
+            StorageGuard.usableSpaceBytes(LogSuApp.instance.filesDir) to
+                StorageGuard.calculateAppStorageUsage(LogSuApp.instance)
+        }
+        freeBytes = free
+        storageUsage = usage
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("LogSU Ayarları & Durum", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -107,29 +127,53 @@ fun SettingsDialog(
 
                 HorizontalDivider(color = BorderColor)
 
-                val freeBytes = remember { StorageGuard.usableSpaceBytes(LogSuApp.instance.filesDir) }
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Depolama Koruması (Emanet Modu):", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text("Depolama Kullanımı & Koruma:", color = TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("LogSU toplam alan:", color = TextSecondary, fontSize = 12.sp)
+                        Text(
+                            text = storageUsage?.let { FormatUtils.formatStorageBytes(it.totalBytes) } ?: "Hesaplanıyor...",
+                            color = AccentSecondary,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                    storageUsage?.let { usage ->
+                        Text(
+                            text = "Aramalar: ${FormatUtils.formatStorageBytes(usage.callsBytes)} • Emanet: ${FormatUtils.formatStorageBytes(usage.guestBytes)}",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text("Mevcut boş alan:", color = TextSecondary, fontSize = 12.sp)
+                        val currentFree = freeBytes
                         Text(
-                            text = formatStorageBytes(freeBytes),
-                            color = if (freeBytes < StorageGuard.MIN_FREE_BYTES_TO_START) AccentRed else AccentGreen,
+                            text = currentFree?.let { FormatUtils.formatStorageBytes(it) } ?: "Hesaplanıyor...",
+                            color = when {
+                                currentFree == null -> TextSecondary
+                                currentFree < StorageGuard.MIN_FREE_BYTES_TO_START -> AccentRed
+                                else -> AccentGreen
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = 12.sp
                         )
                     }
                     Text(
-                        "• Emanet modu için en az ${formatStorageBytes(StorageGuard.MIN_FREE_BYTES_TO_START)} boş alan gerekir",
+                        "• Emanet modu için en az ${FormatUtils.formatStorageBytes(StorageGuard.MIN_FREE_BYTES_TO_START)} boş alan gerekir",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
                     Text(
-                        "• Açık unutulursa: boş alan ${formatStorageBytes(StorageGuard.MIN_FREE_BYTES_RUNTIME)} altına inince, oturum ${formatStorageBytes(StorageGuard.MAX_SESSION_BYTES)} boyutu veya ${StorageGuard.MAX_SESSION_DURATION_MS / 3_600_000L} saati aşınca otomatik durur",
+                        "• Açık unutulursa: boş alan ${FormatUtils.formatStorageBytes(StorageGuard.MIN_FREE_BYTES_RUNTIME)} altına inince, oturum ${FormatUtils.formatStorageBytes(StorageGuard.MAX_SESSION_BYTES)} boyutu veya ${StorageGuard.MAX_SESSION_DURATION_MS / 3_600_000L} saati aşınca otomatik durur",
                         color = AccentOrange,
                         fontSize = 12.sp
                     )
@@ -143,6 +187,7 @@ fun SettingsDialog(
                             try {
                                 val count = LogSuApp.instance.repository.purgeOldRecords()
                                 purgeStatus = "$count adet süresi dolan arama temizlendi."
+                                storageRefreshKey++
                             } catch (e: Exception) {
                                 purgeStatus = "Temizleme başarısız: ${e.message ?: "Bilinmeyen hata"}"
                             } finally {
@@ -171,12 +216,4 @@ fun SettingsDialog(
         },
         containerColor = DarkSurface
     )
-}
-
-private fun formatStorageBytes(bytes: Long): String {
-    return when {
-        bytes >= 1_000_000_000L -> String.format(Locale.US, "%.1f GB", bytes / 1_000_000_000.0)
-        bytes >= 1_000_000L -> String.format(Locale.US, "%.0f MB", bytes / 1_000_000.0)
-        else -> "$bytes B"
-    }
 }

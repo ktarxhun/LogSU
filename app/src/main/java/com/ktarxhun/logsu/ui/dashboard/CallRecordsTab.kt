@@ -27,7 +27,10 @@ import com.ktarxhun.logsu.ui.components.ConfirmDeleteDialog
 import com.ktarxhun.logsu.ui.player.LogSuPlayerActivity
 import com.ktarxhun.logsu.ui.theme.*
 import com.ktarxhun.logsu.util.GalleryExporter
+import com.ktarxhun.logsu.util.StorageGuard
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -41,7 +44,14 @@ fun CallRecordsTab(
     var searchQuery by remember { mutableStateOf("") }
     var recordToDelete by remember { mutableStateOf<CallRecord?>(null) }
     var exportingRecordId by remember { mutableStateOf<Long?>(null) }
+    var callsStorageBytes by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(records) {
+        callsStorageBytes = withContext(Dispatchers.IO) {
+            StorageGuard.callRecordingsSizeBytes(context.filesDir)
+        }
+    }
 
     val filteredRecords = remember(records, searchQuery) {
         if (searchQuery.isBlank()) records
@@ -70,6 +80,27 @@ fun CallRecordsTab(
                 unfocusedContainerColor = DarkSurface
             )
         )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Arama Kayıtları (${records.size})",
+                color = TextSecondary,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = callsStorageBytes?.let { "Toplam: ${FormatUtils.formatStorageBytes(it)}" } ?: "Hesaplanıyor...",
+                color = AccentSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
 
         if (filteredRecords.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
