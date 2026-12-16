@@ -21,6 +21,7 @@ import com.ktarxhun.logsu.service.CallReceiver
 import com.ktarxhun.logsu.service.GuestGuardService
 import com.ktarxhun.logsu.service.RetentionWorker
 import com.ktarxhun.logsu.ui.auth.AppSessionLock
+import com.ktarxhun.logsu.util.AppSettings
 import com.topjohnwu.superuser.Shell
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +111,7 @@ class LogSuApp : Application() {
             }
 
             if (mode == AudioManager.MODE_IN_COMMUNICATION) {
+                if (!AppSettings.isRecordWhatsAppCalls(this)) return
                 voipStopJob?.cancel()
                 voipStopJob = null
                 if (isVoipCallActive) return

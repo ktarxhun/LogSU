@@ -156,7 +156,7 @@ class ScreenRecordController {
         stateMutex.withLock {
             if (shouldRecord) return@withContext true
 
-            if (!RootShellManager.isRootAvailable()) {
+            if (!RootShellManager.isRootCached() && !RootShellManager.isRootAvailable()) {
                 Log.w(TAG, "Root yetkisi yok, ekran kaydi baslatilamadi")
                 return@withContext false
             }
@@ -169,9 +169,10 @@ class ScreenRecordController {
             }
             shouldRecord = true
 
-            // Yalnizca takili kalmis eski screenrecord sureci varsa temizle
-            RootShellManager.execute("if pidof screenrecord >/dev/null 2>&1; then killall -2 screenrecord 2>/dev/null; sleep 0.2; fi")
-            cleanupOrphanedRecorders(context, outputFile)
+            // Eski takili surec/flag temizligini kayit baslatmayi bekletmeden paralel yurut
+            controllerScope.launch {
+                cleanupOrphanedRecorders(context, outputFile)
+            }
 
             val powerManager = context.getSystemService(PowerManager::class.java)
             val apkPath = context.packageCodePath
@@ -197,6 +198,7 @@ class ScreenRecordController {
                         break
                     }
 
+                    val isFirstSegment = (partIdx == 0)
                     val segFile = File(
                         outputFile.parentFile,
                         "${outputFile.nameWithoutExtension}_seg${partIdx++}.mp4"
@@ -205,9 +207,12 @@ class ScreenRecordController {
                     val stopFile = File(context.filesDir, "rec_stop_${System.nanoTime()}.flag")
 
                     val usingDisplayRecorder = useVirtualDisplay
+                    val preClean = if (isFirstSegment) {
+                        "pkill -f 'com.ktarxhun.logsu.root.RootDisplayRecor[d]er' 2>/dev/null; "
+                    } else ""
                     val cmd = if (usingDisplayRecorder) {
                         synchronized(activeProcessLock) { activeStopFile = stopFile }
-                        "rm -f ${RootShellManager.shellQuote(stopFile.absolutePath)}; " +
+                        "${preClean}rm -f ${RootShellManager.shellQuote(stopFile.absolutePath)}; " +
                             "CLASSPATH=${RootShellManager.shellQuote(apkPath!!)} app_process /system/bin " +
                             "com.ktarxhun.logsu.root.RootDisplayRecorder " +
                             "${RootShellManager.shellQuote(segFile.absolutePath)} $width $height $bitRate " +
@@ -368,12 +373,6 @@ class ScreenRecordController {
     }
 
     private suspend fun cleanupOrphanedRecorders(context: Context, outputFile: File) {
-        runCatching {
-            RootShellManager.execute(
-                "pkill -f 'com.ktarxhun.logsu.root.RootDisplayRecor[d]er' 2>/dev/null; true"
-            )
-        }.onFailure { Log.w(TAG, "Artik root kaydedici temizligi basarisiz", it) }
-
         val cutoff = System.currentTimeMillis() - 10L * 60L * 1000L
 
         val parent = outputFile.parentFile

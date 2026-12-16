@@ -45,12 +45,24 @@ fun CallRecordsTab(
     var recordToDelete by remember { mutableStateOf<CallRecord?>(null) }
     var exportingRecordId by remember { mutableStateOf<Long?>(null) }
     var callsStorageBytes by remember { mutableStateOf<Long?>(null) }
+    var recordSizes by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
     val scope = rememberCoroutineScope()
 
     LaunchedEffect(records) {
-        callsStorageBytes = withContext(Dispatchers.IO) {
-            StorageGuard.callRecordingsSizeBytes(context.filesDir)
+        val (totalBytes, sizeMap) = withContext(Dispatchers.IO) {
+            val total = StorageGuard.callRecordingsSizeBytes(context.filesDir)
+            val map = HashMap<Long, Long>(records.size)
+            for (r in records) {
+                val path = r.audioFilePath ?: continue
+                val f = File(path)
+                if (f.exists()) {
+                    map[r.id] = f.length()
+                }
+            }
+            total to map
         }
+        callsStorageBytes = totalBytes
+        recordSizes = sizeMap
     }
 
     val filteredRecords = remember(records, searchQuery) {
@@ -116,9 +128,14 @@ fun CallRecordsTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(filteredRecords, key = { it.id }) { record ->
+                items(
+                    items = filteredRecords,
+                    key = { it.id },
+                    contentType = { "call_record" }
+                ) { record ->
                     CallRecordCard(
                         record = record,
+                        fileSizeBytes = recordSizes[record.id],
                         isExporting = exportingRecordId == record.id,
                         onToggleLock = { onToggleLock(record) },
                         onDelete = { recordToDelete = record },
@@ -171,6 +188,7 @@ fun CallRecordsTab(
 @Composable
 fun CallRecordCard(
     record: CallRecord,
+    fileSizeBytes: Long? = null,
     isExporting: Boolean = false,
     onToggleLock: () -> Unit,
     onDelete: () -> Unit,
@@ -179,6 +197,9 @@ fun CallRecordCard(
 ) {
     val dateStr = remember(record.startTime) { FormatUtils.formatCardDate(record.startTime) }
     val durationStr = remember(record.durationSeconds) { FormatUtils.formatDurationSeconds(record.durationSeconds) }
+    val sizeStr = remember(fileSizeBytes) {
+        fileSizeBytes?.takeIf { it > 0L }?.let { FormatUtils.formatStorageBytes(it) }
+    }
 
     val typeColor = when (record.callType) {
         CallType.INCOMING_GSM -> AccentGreen
@@ -250,12 +271,21 @@ fun CallRecordCard(
                     }
                 }
 
-                Text(
-                    text = durationStr,
-                    color = AccentSecondary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = durationStr,
+                        color = AccentSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (sizeStr != null) {
+                        Text(
+                            text = sizeStr,
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
             }
 
             if (!record.transcript.isNullOrBlank()) {

@@ -41,7 +41,7 @@ class GuardTileLaunchActivity : Activity() {
             GuestGuardService.startService(applicationContext, triggerTileRefresh = true)
         }
 
-        window.decorView.postDelayed({
+        window.decorView.post {
             if (!isFinishing && !isDestroyed) {
                 finish()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -51,7 +51,7 @@ class GuardTileLaunchActivity : Activity() {
                     overridePendingTransition(0, 0)
                 }
             }
-        }, 150L)
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {

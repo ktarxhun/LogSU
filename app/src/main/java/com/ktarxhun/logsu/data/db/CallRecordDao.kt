@@ -40,6 +40,9 @@ interface CallRecordDao {
     """)
     suspend fun getRecordsToPurge(contactThreshold: Long, unknownThreshold: Long): List<CallRecord>
 
+    @Query("SELECT * FROM call_records WHERE isLocked = 0 AND callType != 'AMBIENT_RECORDING'")
+    suspend fun getAllUnlockedRecords(): List<CallRecord>
+
     @Query("DELETE FROM call_records WHERE id IN (:ids)")
     suspend fun deleteRecordsByIds(ids: List<Long>)
 

@@ -126,7 +126,11 @@ fun GuestSessionsTab(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
-                items(sessions, key = { it.id }) { session ->
+                items(
+                    items = sessions,
+                    key = { it.id },
+                    contentType = { "guest_session" }
+                ) { session ->
                     GuestSessionCard(
                         session = session,
                         isExporting = exportingSessionId == session.id,

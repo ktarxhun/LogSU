@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ktarxhun.logsu.LogSuApp
 import com.ktarxhun.logsu.ui.FormatUtils
+import com.ktarxhun.logsu.ui.components.ConfirmDeleteDialog
 import com.ktarxhun.logsu.ui.theme.*
 import com.ktarxhun.logsu.util.AppSettings
 import com.ktarxhun.logsu.util.StorageGuard
@@ -33,6 +34,13 @@ fun SettingsDialog(
     var onlyHiddenNumbers by remember {
         mutableStateOf(AppSettings.isOnlyHiddenNumbers(LogSuApp.instance))
     }
+    var onlyUnknownNumbers by remember {
+        mutableStateOf(AppSettings.isOnlyUnknownNumbers(LogSuApp.instance))
+    }
+    var recordWhatsAppCalls by remember {
+        mutableStateOf(AppSettings.isRecordWhatsAppCalls(LogSuApp.instance))
+    }
+    var showClearUnlockedConfirm by remember { mutableStateOf(false) }
     var storageRefreshKey by remember { mutableIntStateOf(0) }
     var freeBytes by remember { mutableStateOf<Long?>(null) }
     var storageUsage by remember { mutableStateOf<StorageUsageBreakdown?>(null) }
@@ -104,6 +112,62 @@ fun SettingsDialog(
                     }
                     Text(
                         "Açıkken yalnızca numarası gizli (çekilmeyen) GSM aramaları saklanır; numarası görünen aramalar kaydedilmez. WhatsApp aramaları etkilenmez.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Sadece kayıtlı olmayan numaraları kaydet",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = onlyUnknownNumbers,
+                            onCheckedChange = {
+                                onlyUnknownNumbers = it
+                                AppSettings.setOnlyUnknownNumbers(LogSuApp.instance, it)
+                            }
+                        )
+                    }
+                    Text(
+                        "Açıkken rehberde kayıtlı kişilerin GSM aramaları kaydedilmez; yalnızca yabancı ve gizli numaralar saklanır.",
+                        color = TextSecondary,
+                        fontSize = 12.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "WhatsApp aramalarını kaydet",
+                            color = TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = recordWhatsAppCalls,
+                            onCheckedChange = {
+                                recordWhatsAppCalls = it
+                                AppSettings.setRecordWhatsAppCalls(LogSuApp.instance, it)
+                            }
+                        )
+                    }
+                    Text(
+                        "WhatsApp ses kayıtlarını WA Enhancer gibi harici bir modülden alıyorsanız bunu kapatabilirsiniz.",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -206,6 +270,21 @@ fun SettingsDialog(
                     )
                 }
 
+                Button(
+                    enabled = !isPurging,
+                    onClick = { showClearUnlockedConfirm = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentRed.copy(alpha = 0.2f)),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        if (isPurging) "Temizleniyor..." else "Kilitli Olmayan Tüm Aramaları Temizle",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AccentRed
+                    )
+                }
+
                 purgeStatus?.let {
                     Text(text = it, color = AccentGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                 }
@@ -216,4 +295,27 @@ fun SettingsDialog(
         },
         containerColor = DarkSurface
     )
+
+    if (showClearUnlockedConfirm) {
+        ConfirmDeleteDialog(
+            title = "Kilitli Olmayan Aramaları Temizle",
+            message = "Delil kilidi bulunmayan tüm arama kayıtları ve ses dosyaları kalıcı olarak silinecek. Kilitli kayıtlar korunacak. Onaylıyor musunuz?",
+            onConfirm = {
+                showClearUnlockedConfirm = false
+                isPurging = true
+                scope.launch {
+                    try {
+                        val count = LogSuApp.instance.repository.deleteAllUnlockedCallRecords()
+                        purgeStatus = "$count adet kilitli olmayan arama silindi."
+                        storageRefreshKey++
+                    } catch (e: Exception) {
+                        purgeStatus = "Temizleme başarısız: ${e.message ?: "Bilinmeyen hata"}"
+                    } finally {
+                        isPurging = false
+                    }
+                }
+            },
+            onDismiss = { showClearUnlockedConfirm = false }
+        )
+    }
 }

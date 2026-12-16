@@ -372,8 +372,10 @@ class GuestGuardService : Service() {
                     screenController.setScreenInteractive(isInteractive)
 
                     touchController.startCapture(tFile, sessionStartTime)
-                    if (RootShellManager.isRootAvailable()) {
-                        RootShellManager.execute("appops set ${RootShellManager.shellQuote(packageName)} GET_USAGE_STATS allow 2>/dev/null")
+                    serviceScope.launch {
+                        if (RootShellManager.isRootCached() || RootShellManager.isRootAvailable()) {
+                            RootShellManager.execute("appops set ${RootShellManager.shellQuote(packageName)} GET_USAGE_STATS allow 2>/dev/null")
+                        }
                     }
                     foregroundWatchJob?.cancel()
                     foregroundWatchJob = serviceScope.launch {

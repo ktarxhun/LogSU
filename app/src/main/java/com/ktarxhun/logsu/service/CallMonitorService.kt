@@ -439,16 +439,18 @@ class CallMonitorService : Service() {
         }
         val isContact = capturedType != CallType.AMBIENT_RECORDING && !finalContactName.isNullOrBlank()
 
-        // "Sadece gizli numaralari kaydet": yalnizca GSM aramalarina uygulanir. Numara cozumlendikten
-        // sonra gizli degilse (gorunen numara) kayit tutulmaz, dosya silinir. WhatsApp/Emanet etkilenmez.
+        // Kullanici filtreleri: yalnizca GSM aramalarina uygulanir (WhatsApp/Emanet etkilenmez).
         val isGsmCall = capturedType == CallType.INCOMING_GSM || capturedType == CallType.OUTGOING_GSM
-        if (isGsmCall &&
-            AppSettings.isOnlyHiddenNumbers(applicationContext) &&
-            !AppSettings.isHiddenNumber(finalNumber)
+        if (isGsmCall && !AppSettings.shouldKeepGsmCall(
+                onlyHidden = AppSettings.isOnlyHiddenNumbers(applicationContext),
+                onlyUnknown = AppSettings.isOnlyUnknownNumbers(applicationContext),
+                phoneNumber = finalNumber,
+                isContact = isContact
+            )
         ) {
-            Log.i(TAG, "Sadece gizli numara modu aktif: numarali arama elendi (sure=${durationSec}s)")
+            Log.i(TAG, "Arama filtreye takildi, kayit elendi (sure=${durationSec}s, isContact=$isContact)")
             runCatching { capturedFile.delete() }
-            if (shutdownWhenDone) shutdownIfIdle("gizli-numara filtresi")
+            if (shutdownWhenDone) shutdownIfIdle("numara filtresi")
             return
         }
 

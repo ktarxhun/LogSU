@@ -88,6 +88,23 @@ class RecordRepository(
         return purgedCount
     }
 
+    suspend fun deleteAllUnlockedCallRecords(): Int {
+        val unlocked = callRecordDao.getAllUnlockedRecords()
+        var deletedCount = 0
+        for (record in unlocked) {
+            val current = callRecordDao.getRecordById(record.id) ?: continue
+            if (current.isLocked) continue
+            try {
+                if (purgeRecord(current)) {
+                    deletedCount++
+                }
+            } catch (e: IOException) {
+                runCatching { Log.w(TAG, "Kilitli olmayan kayit silinemedi (ID=${current.id}): ${e.message}") }
+            }
+        }
+        return deletedCount
+    }
+
     /**
      * Temizlikte kilit yarisini onler: once kosullu DB silme yapilir; kilit bu arada
      * kapatilmissa satir silinir ve dosyalar best effort silinir. Quarantine/geri tasinma
